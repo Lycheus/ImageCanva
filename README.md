@@ -4,7 +4,8 @@ A fast, portable image viewer for Windows with a zoomable canvas like the ComfyU
 
 - One small `.exe`, nothing to install. Runs on 64-bit Windows 10 and 11.
 - Drawn with Direct3D 11 in step with the display. Decoding, scaling and uploading happen on background threads.
-- Files start loading while you are still dragging them over the window, so they are usually there the moment you let go.
+- Files start loading while you are still dragging them over the window. Large folders appear in groups as their headers are read.
+- The viewer keeps an overview of the collection and gives the fitted image first choice of full-resolution detail. If a very large image needs a reduced decode, its label shows the available resolution.
 
 ## Build
 
@@ -41,6 +42,11 @@ JPEG, PNG, BMP, GIF (first frame), TIFF (first page) and ICO always work. WebP, 
 | `src/Images.cs` | Decoding, tiles and the background loader |
 | `src/Ui.cs` | Toolbar, labels and messages |
 | `src/Native.cs` | Win32 and COM declarations |
+| `src/Bench.cs` | Built-in load and frame timing reports |
+
+## Testing
+
+Run `test.cmd` for the workspace, scheduling, upload pacing and import checks. Run `test.cmd --device` to also exercise real Direct3D texture uploads and a PNG decode through the loader. Both use the same Windows compiler as the viewer. The tests compile separately and stay out of the portable executable.
 
 ## Measuring
 
@@ -49,4 +55,8 @@ ImageCanvas.exe --bench 8 report.txt <folder>
 ImageCanvas.exe --bench-load report.txt [hover=300] <files or folder>
 ```
 
-The first reports frame times while zooming and panning during loading, the second how long images take to appear after a drop. Run them with the screen unlocked; Windows slows drawing down on a locked PC.
+The first reports frame times while zooming and panning during loading. A late frame takes more than 1.5 times the run's median interval. The second measures readiness before drawing, successful presentation, requested detail and fade completion after a drop. A small native image may need only a preview texture. The visible native count tells you how many images are using source pixels.
+
+Run with the screen unlocked. Compare repeated runs on the same display and files. Texture reservations include previews, mip levels, tile overlap and queued work. Decode reservations cover application pixel buffers. Driver overhead, codec internals and pooled tile scratch are separate. The viewer trims scratch buffers after idle or Clear.
+
+Exit code 0 indicates a completed run. Check the report for individual file failures. Invalid input, no usable images or a timeout return 2. Unexpected errors return 1.

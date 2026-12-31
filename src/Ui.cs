@@ -271,9 +271,12 @@ namespace ImageCanvas
         public void DrawChip(Renderer r, Item it, float x, float y, int maxW, Cmd hover)
         {
             int h = (int)(30 * S);
-            chip.Request(r, it.path + "|" + it.GetHashCode() + hover + maxW, it, delegate
+            int reduction = it.full != null && (it.full.w < it.srcW || it.full.h < it.srcH)
+                ? Loader.Reduction(it, r.VramBudget) : 1;
+            chip.Request(r, it.path + "|" + it.GetHashCode() + hover + maxW + "|" + reduction, it, delegate
             {
                 string dims = it.dispW + " × " + it.dispH;
+                if (reduction > 1) dims += "  ·  1/" + reduction + " resolution";
                 float nameW = Measure(it.name, small) + 2, dimW = Measure(dims, small) + 2, fixedW = (26 + 30) * S;
                 bool showDims = maxW > fixedW + dimW + 80 * S;
                 float room = maxW - fixedW - (showDims ? dimW + 10 * S : 0);

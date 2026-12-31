@@ -102,36 +102,44 @@ float4 psGrid(P i) : SV_Target {
         {
             Width = Math.Max(1, w); Height = Math.Max(1, h);
             if (device == null) CreateDevice();
-            void* dxgi = Com.Query(device, IID_DXGIDevice1);
-            void* adapter; Com.Check(Com.Call(dxgi, 7, &adapter), "GetAdapter");
-            byte* desc = stackalloc byte[304];
-            Com.Check(Com.Call(adapter, 8, desc), "GetDesc");
-            AdapterName = new string((char*)desc);
-            long dedicated = *(long*)(desc + 272), shared = *(long*)(desc + 288);
-            VramBudget = dedicated >= (1L << 30) ? dedicated / 2 : Math.Max(512L << 20, Math.Min(2L << 30, shared / 4));
+            void* dxgi = Com.Query(device, IID_DXGIDevice1), adapter = null, factory = null, sc = null;
+            if (dxgi == null) throw new Exception("The device does not support DXGI.");
+            try
+            {
+                Com.Check(Com.Call(dxgi, 7, &adapter), "GetAdapter");
+                byte* desc = stackalloc byte[304];
+                Com.Check(Com.Call(adapter, 8, desc), "GetDesc");
+                AdapterName = new string((char*)desc);
+                long dedicated = *(long*)(desc + 272), shared = *(long*)(desc + 288);
+                VramBudget = dedicated >= (1L << 30) ? dedicated / 2 : Math.Max(512L << 20, Math.Min(2L << 30, shared / 4));
 
-            Guid iid = IID_DXGIFactory2; void* factory;
-            Com.Check(Com.Call(adapter, 6, &iid, &factory), "GetParent");
-            uint* sd = stackalloc uint[12];
-            sd[0] = (uint)Width; sd[1] = (uint)Height; sd[2] = BGRA8; sd[3] = 0; sd[4] = 1; sd[5] = 0;
-            sd[6] = 0x20; sd[7] = 2; sd[8] = 1; sd[9] = 4; sd[10] = 0; sd[11] = SwapFlags;
-            void* sc; Com.Check(Com.Call(factory, 15, device, (void*)hwnd, sd, null, null, &sc), "Creating the swap chain");
-            Com.Call(factory, 8, (void*)hwnd, (void*)3);
-            swap = Com.Query(sc, IID_SwapChain2);
-            Com.Release(sc); Com.Release(factory); Com.Release(adapter); Com.Release(dxgi);
+                Guid iid = IID_DXGIFactory2;
+                Com.Check(Com.Call(adapter, 6, &iid, &factory), "GetParent");
+                uint* sd = stackalloc uint[12];
+                sd[0] = (uint)Width; sd[1] = (uint)Height; sd[2] = BGRA8; sd[3] = 0; sd[4] = 1; sd[5] = 0;
+                sd[6] = 0x20; sd[7] = 2; sd[8] = 1; sd[9] = 4; sd[10] = 0; sd[11] = SwapFlags;
+                Com.Check(Com.Call(factory, 15, device, (void*)hwnd, sd, null, null, &sc), "Creating the swap chain");
+                Com.Call(factory, 8, (void*)hwnd, (void*)3);
+                swap = Com.Query(sc, IID_SwapChain2);
+                if (swap == null) throw new Exception("The swap chain does not support frame latency control.");
+            }
+            finally { Com.Release(sc); Com.Release(factory); Com.Release(adapter); Com.Release(dxgi); }
             Com.Call(swap, 31, (void*)1);
             waitable = (IntPtr)Com.Call(swap, 33);
             frameReady = false;
-            CreateTarget();
+            Com.Check(CreateTarget(), "Creating the render target");
             CreatePipeline();
         }
 
-        void CreateTarget()
+        long CreateTarget()
         {
             Guid iid = IID_Texture2D; void* back; void* v;
-            Com.Check(Com.Call(swap, 9, null, &iid, &back), "GetBuffer");
-            Com.Check(Com.Call(device, 9, back, null, &v), "CreateRenderTargetView");
-            Com.Release(back); rtv = v;
+            long hr = Com.Call(swap, 9, null, &iid, &back);
+            if (!Com.Ok(hr)) return hr;
+            hr = Com.Call(device, 9, back, null, &v);
+            Com.Release(back);
+            if (Com.Ok(hr)) rtv = v;
+            return hr;
         }
 
         static readonly string[] Entries = { "psImage", "psUi", "psSolid", "psGrid", "vsMain" };
@@ -209,15 +217,27 @@ float4 psGrid(P i) : SV_Target {
             return (IntPtr)srv;
         }
 
-        public void Resize(int w, int h)
+        // A monitor change can report a lost device during resize, before Present.
+        // In that case the caller must recreate the device before drawing again.
+        public bool Resize(int w, int h)
         {
             w = Math.Max(1, w); h = Math.Max(1, h);
-            if (w == Width && h == Height) return;
-            Width = w; Height = h;
+            if (w == Width && h == Height && rtv != null) return true;
             Com.Call(ctx, 33, null, null, null);
             Com.Release(ref rtv);
-            Com.Check(Com.Call(swap, 13, null, (void*)w, (void*)h, null, (void*)SwapFlags), "ResizeBuffers");
-            CreateTarget();
+            long hr = Com.Call(swap, 13, null, (void*)w, (void*)h, null, (void*)SwapFlags);
+            if (Com.Ok(hr)) hr = CreateTarget();
+            switch ((uint)hr)
+            {
+                case 0x887A0005: // DXGI_ERROR_DEVICE_REMOVED
+                case 0x887A0006: // DXGI_ERROR_DEVICE_HUNG
+                case 0x887A0007: // DXGI_ERROR_DEVICE_RESET
+                case 0x887A0020: // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+                    return false;
+            }
+            Com.Check(hr, "Resizing the render target");
+            Width = w; Height = h;
+            return true;
         }
 
         public void Begin() { nv = 0; nc = 0; }
@@ -267,8 +287,10 @@ float4 psGrid(P i) : SV_Target {
 
         // Returns false when the graphics device was lost and must be recreated.
         public Action BeforePresent;
+        public bool Presented { get; private set; }
         public bool End()
         {
+            Presented = false;
             byte* map = stackalloc byte[16];
             if (nv > vbCap)
             {
@@ -307,6 +329,7 @@ float4 psGrid(P i) : SV_Target {
             if (BeforePresent != null) BeforePresent();
             int hr = (int)Com.Call(swap, 8, (void*)1, null);
             frameReady = false;
+            Presented = hr == 0;
             return hr >= 0;
         }
 

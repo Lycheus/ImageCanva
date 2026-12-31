@@ -20,7 +20,7 @@ namespace ImageCanvas
     struct View { public double s, x, y; }   // screen = canvas * s + (x, y)
     struct Rc { public double x0, y0, x1, y1; }
 
-    sealed unsafe class App : IDropTarget
+    sealed unsafe partial class App : IDropTarget
     {
         const string AppName = "Image Canvas";
         const double ZoomTau = 0.045, FlyTau = 0.085, LayoutTau = 0.075, FadeTime = 0.08;
@@ -49,7 +49,18 @@ namespace ImageCanvas
         IntPtr curArrow, curMove, curHand;
         Bench bench;
 
-        sealed class AddBatch { public string[] paths; public List<Item> items = new List<Item>(); public List<string> failed = new List<string>(); public int index; public bool ready, dropped; public volatile bool cancelled; }
+        sealed class AddBatch
+        {
+            public string[] paths;
+            public List<string> files;
+            public readonly List<Item> items = new List<Item>();
+            public readonly List<string> failed = new List<string>();
+            public int index, next;
+            public bool ready;
+            public volatile bool published, cancelled;
+        }
+        bool ImportsPending { get { return batches.Count != 0; } }
+        int ImportFailures, remainingHeaders;
 
         [STAThread]
         static int Main(string[] args)
@@ -57,6 +68,12 @@ namespace ImageCanvas
             try { return new App().Run(args); }
             catch (Exception e)
             {
+                if (IsBenchmark(args))
+                {
+                    int report = args[0] == "--bench" ? 2 : 1;
+                    if (args.Length > report) WriteReport(args[report], "status         error\r\n" + e);
+                    return 1;
+                }
                 Win.MessageBoxW(IntPtr.Zero, "Image Canvas had to stop.\n\n" + e.Message + "\n\n" + e.StackTrace, AppName, 0x10);
                 return 1;
             }
@@ -66,20 +83,19 @@ namespace ImageCanvas
 
         int Run(string[] args)
         {
+            if (!ConfigureBenchmark(ref args)) return 2;
             GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
             Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
             Win.OleInitialize(IntPtr.Zero);
-            if (args.Length > 2 && args[0].Equals("--bench"))
+            Task deviceTask = Task.Factory.StartNew(delegate
             {
-                bench = new Bench(double.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture), args[2]); r.BeforePresent = delegate { Mark(6); };
-                string[] rest = new string[args.Length - 3]; Array.Copy(args, 3, rest, 0, rest.Length); benchFiles = rest; args = new string[0];
-            }
-            Task deviceTask = Task.Factory.StartNew(delegate { r.CreateDevice(); });
-            Task.Factory.StartNew(delegate { Renderer.CompileShaders(); WarmUp(); });
-            if (args.Length > 2 && args[0] == "--bench-load")
+                long start = Stats.Now(); r.CreateDevice(); deviceTicks = Stats.Now() - start;
+            });
+            Task.Factory.StartNew(delegate
             {
-                loadReport = args[1]; Stats.On = true; if (args[2].StartsWith("hover=")) { loadHover = double.Parse(args[2].Substring(6)) / 1000; args[2] = args[1]; string[] cut = new string[args.Length - 1]; Array.Copy(args, 1, cut, 0, cut.Length); args = cut; } loadFiles = new string[args.Length - 2]; Array.Copy(args, 2, loadFiles, 0, loadFiles.Length); args = new string[0];
-            }
+                long start = Stats.Now(); Renderer.CompileShaders(); shaderTicks = Stats.Now() - start;
+                WarmUp();
+            });
             IntPtr inst = Win.GetModuleHandleW(IntPtr.Zero);
             curArrow = Win.LoadCursorW(IntPtr.Zero, (IntPtr)32512); curMove = Win.LoadCursorW(IntPtr.Zero, (IntPtr)32646); curHand = Win.LoadCursorW(IntPtr.Zero, (IntPtr)32649);
             proc = WndProc;
@@ -95,7 +111,7 @@ namespace ImageCanvas
             int dark = 1; Win.DwmSetWindowAttribute(hwnd, 20, ref dark, 4);
             // Show the window at once and let the graphics card get ready meanwhile; files are already being read too.
             if (args.Length > 0) AddFiles(args, int.MaxValue);
-            Win.ShowWindow(hwnd, 5); shownAt = SinceStart();
+            Win.ShowWindow(hwnd, 5); if (benchReport != null) shownAt = SinceStart();
             while (!deviceTask.IsCompleted)
             {
                 if (!Pump()) return 0;
@@ -103,7 +119,7 @@ namespace ImageCanvas
             }
             if (deviceTask.IsFaulted) throw deviceTask.Exception.InnerException;
             RECT rc; Win.GetClientRect(hwnd, out rc);
-            r.Create(hwnd, rc.right, rc.bottom);
+            long setup = Stats.Now(); r.Create(hwnd, rc.right, rc.bottom); setupTicks = Stats.Now() - setup;
             UiTex.Window = hwnd; ui.SetScale(Win.GetDpiForWindow(hwnd) / 96f);
             UploadGate.SetRefresh(Win.RefreshInterval());
             loader = new Loader(hwnd); loader.SetDevice(r.device, r.VramBudget);
@@ -111,11 +127,13 @@ namespace ImageCanvas
             cur.s = tgt.s = 1; cur.x = tgt.x = r.Width / 2.0; cur.y = tgt.y = r.Height / 2.0;
             ready = true;
             TakeBatches();
-            Frame(); readyAt = SinceStart();
+            benchEpoch = Stats.Now();
+            Frame();
 
             while (running)
             {
                 if (!Pump()) break;
+                if (benchReport != null && BenchmarkExpired()) FinishBenchmark("timeout", false);
                 if ((dirty || animating) && !Win.IsIconic(hwnd))
                 {
                     r.WaitForFrame(); if (bench != null) bench.Waited();
@@ -125,16 +143,15 @@ namespace ImageCanvas
                 else
                 {
                     idle = true; UploadGate.Idle();
-                    Win.MsgWaitForMultipleObjectsEx(0, IntPtr.Zero, 0xFFFFFFFF, 0x4FF, 4);
+                    Win.MsgWaitForMultipleObjectsEx(0, IntPtr.Zero, benchReport == null ? 0xFFFFFFFFu : 100u, 0x4FF, 4);
                 }
             }
             loader.Stop();
             Win.RevokeDragDrop(hwnd);
-            return 0;
+            return benchExit;
         }
 
-        bool ready; double shownAt, readyAt;
-        static double SinceStart() { return (DateTime.Now - Process.GetCurrentProcess().StartTime).TotalMilliseconds; }
+        bool ready;
 
         // Compiles every method ahead of time in the background, so the first zoom or drag is as smooth as the hundredth.
         static void WarmUp()
@@ -142,7 +159,7 @@ namespace ImageCanvas
             const BindingFlags All = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
             foreach (Type t in typeof(App).Assembly.GetTypes())
             {
-                if (t.IsInterface || t.ContainsGenericParameters) continue;
+                if (t == typeof(Bench) || t.IsInterface || t.ContainsGenericParameters) continue;
                 foreach (MethodInfo m in t.GetMethods(All))
                     if (!m.IsAbstract && m.GetMethodBody() != null)
                         try { System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(m.MethodHandle); } catch (Exception) { }
@@ -165,39 +182,59 @@ namespace ImageCanvas
 
         void AddFiles(string[] paths, int index) { Prepare(paths, index, true); }
 
-        // Reads the headers in the background. With dropped = false the files are only hovering over the window:
-        // they are loaded ahead of time and thrown away again if the pointer leaves.
+        // The UI owns the queue, in the order the user committed imports. Hovering only primes the first group.
         AddBatch Prepare(string[] paths, int index, bool dropped)
         {
-            AddBatch b = new AddBatch(); b.paths = paths; b.index = index; b.dropped = dropped;
+            AddBatch b = new AddBatch(); b.paths = paths; b.index = index;
+            if (dropped) batches.Add(b);
+            ReadNext(b);
+            return b;
+        }
+
+        // At most one group per import is waiting for the UI. The worker owns its buffers until publication.
+        void ReadNext(AddBatch b)
+        {
             ThreadPool.QueueUserWorkItem(delegate
             {
-                List<string> files = new List<string>();
-                foreach (string p in paths)
+                if (b.files == null)
                 {
-                    try
+                    b.files = new List<string>();
+                    foreach (string p in b.paths)
                     {
-                        if (Directory.Exists(p)) { foreach (string f in Directory.GetFiles(p)) if (IsImage(f)) files.Add(f); }
-                        else files.Add(Path.GetFullPath(p));
+                        if (b.cancelled) return;
+                        try
+                        {
+                            if (Directory.Exists(p))
+                            {
+                                foreach (string f in Directory.EnumerateFiles(p))
+                                {
+                                    if (b.cancelled) return;
+                                    if (IsImage(f)) b.files.Add(f);
+                                }
+                            }
+                            else b.files.Add(Path.GetFullPath(p));
+                        }
+                        catch (Exception) { b.failed.Add(p); }
                     }
-                    catch (Exception) { b.failed.Add(p); }
+                    if (b.cancelled) return;
+                    b.files.Sort(ByName);
                 }
-                files.Sort(ByName);
-                Item[] made = new Item[files.Count];
+                Item[] made = new Item[Math.Min(128, b.files.Count - b.next)];
                 ParallelOptions po = new ParallelOptions(); po.MaxDegreeOfParallelism = 16;
-                Parallel.For(0, files.Count, po, delegate(int i)
+                Parallel.For(0, made.Length, po, delegate(int i)
                 {
                     if (b.cancelled) return;
-                    Item it = new Item(); it.path = files[i]; it.name = Path.GetFileName(files[i]);
+                    Item it = new Item(); it.path = b.files[b.next + i]; it.name = Path.GetFileName(it.path);
                     long s0 = Stats.Now();
                     try { Wic.ReadHeader(it); made[i] = it; } catch (Exception) { }
                     Stats.Add(0, s0);
                 });
-                for (int i = 0; i < made.Length; i++) if (made[i] != null) b.items.Add(made[i]); else b.failed.Add(files[i]);
-                lock (batches) batches.Add(b);
+                if (b.cancelled) return;
+                for (int i = 0; i < made.Length; i++) if (made[i] != null) b.items.Add(made[i]); else b.failed.Add(b.files[b.next + i]);
+                b.next += made.Length;
+                b.published = true;
                 Win.PostMessageW(hwnd, Win.WM_APP_ADD, IntPtr.Zero, IntPtr.Zero);
             });
-            return b;
         }
 
         static bool IsImage(string f) { return Array.IndexOf(Extensions, Path.GetExtension(f).ToLowerInvariant()) >= 0; }
@@ -209,32 +246,50 @@ namespace ImageCanvas
 
         void TakeBatches()
         {
-            while (true)
+            while (ImportsPending && batches[0].published)
             {
-                AddBatch b;
-                lock (batches) { if (batches.Count == 0) return; b = batches[0]; batches.RemoveAt(0); }
-                b.ready = true;
-                if (b.dropped) Insert(b); else if (!b.cancelled) LoadAhead(b);
+                AddBatch b = batches[0];
+                b.published = false;
+                Insert(b);
+                if (b.next == b.files.Count) batches.RemoveAt(0);
+                else
+                {
+                    b.items.Clear(); b.failed.Clear();
+                    ReadNext(b);
+                    break;
+                }
             }
+            if (!ImportsPending && ahead != null && ahead.published && !ahead.ready)
+            {
+                ahead.ready = true;
+                LoadAhead(ahead);
+            }
+            ApplySort();
         }
 
         void Insert(AddBatch b)
         {
-            if (b == ahead) ahead = null;
+            // Reserve for the whole folder on the first group, so subsequent groups don't
+            // invalidate every preview as they cross a thumbnail-size boundary.
+            remainingHeaders = b.files.Count - b.next;
+            ImportFailures += b.failed.Count;
             if (b.items.Count > 0)
             {
                 bool first = items.Count == 0;
                 if (first) { refW = b.items[0].dispW; refH = b.items[0].dispH; }
-                items.InsertRange(Math.Max(0, Math.Min(b.index, items.Count)), b.items);
+                int at = Math.Max(0, Math.Min(b.index, items.Count));
+                items.InsertRange(at, b.items);
+                // Preserve the order of drops at the same gap, including drops on an empty canvas.
+                foreach (AddBatch pending in batches)
+                    if (pending.index != int.MaxValue && pending.index >= at) pending.index += b.items.Count;
                 foreach (Item it in b.items)
                 {
                     if (it.preview != null) it.previewFade = 1; if (it.full != null) it.fullFade = 1; // loaded while hovering: simply there
                     if (it.failed) b.failed.Add(it.path);
                 }
                 Layout();
-                if (first) { fit = Fit.All; Refit(true); } else if (fit == Fit.All) Refit(false);
-                PlanLoading(); // decide what is needed before the loader sees the new images, so nothing is decoded twice
-                lock (loader.Lock) SyncLoader();
+                if (first) { fit = Fit.All; Refit(true); } else if (fit != Fit.None) Refit(false);
+                planDirty = true;
                 UpdateTitle();
             }
             if (b.failed.Count > 0) CouldNotOpen(b.failed);
@@ -243,29 +298,24 @@ namespace ImageCanvas
 
         // The files being dragged over the window, if any.
         AddBatch ahead;
+        double aheadScale;
         void LoadAhead(AddBatch b)
         {
             if (b.items.Count == 0) return;
             if (items.Count == 0) { refW = b.items[0].dispW; refH = b.items[0].dispH; }
-            // Work out how large they would be if dropped now, then put the layout back.
             List<Item> all = new List<Item>(items); all.InsertRange(Math.Max(0, Math.Min(dropIndex, all.Count)), b.items);
-            Arrange(all); double s = items.Count == 0 || fit == Fit.All ? FitView(all, null).s : tgt.s; long planned = 0; int n = 0;
-            foreach (Item it in b.items)
-            {
-                it.placed = false; it.onScreen = true; it.priority = n++;
-                long bytes = Loader.FullBytes(it, r.VramBudget);
-                it.wantFull = Math.Max(it.tw, it.th) * s > 960 * 1.05 && planned + bytes < Math.Min(1L << 30, r.VramBudget / 2);
-                if (it.wantFull) planned += bytes;
-            }
+            Arrange(all); aheadScale = items.Count == 0 || fit == Fit.All ? FitView(all, null).s : tgt.s;
+            foreach (Item it in b.items) { it.placed = false; it.onScreen = true; }
             Arrange(items);
-            lock (loader.Lock) SyncLoader();
+            planDirty = dirty = true;
         }
         void CancelAhead()
         {
             if (ahead == null) return;
             AddBatch b = ahead; ahead = null; b.cancelled = true;
             if (!b.ready) return;
-            lock (loader.Lock) { foreach (Item it in b.items) it.removed = true; SyncLoader(); }
+            foreach (Item it in b.items) it.removed = true;
+            planDirty = dirty = true;
             foreach (Item it in b.items) Free(it);
         }
 
@@ -278,49 +328,80 @@ namespace ImageCanvas
         }
         void Toast(string s) { toast = s; toastEnd = clock + 5; dirty = true; }
 
-        // Call with loader.Lock held.
-        void SyncLoader()
-        {
-            loader.Items.Clear(); loader.Items.AddRange(items);
-            if (ahead != null && ahead.ready) loader.Items.AddRange(ahead.items);
-            Monitor.PulseAll(loader.Lock);
-        }
 
         void Remove(Item it)
         {
-            lock (loader.Lock) { it.removed = true; items.Remove(it); SyncLoader(); }
+            int at = items.IndexOf(it);
+            if (at < 0) return;
+            foreach (AddBatch pending in batches)
+                if (pending.index != int.MaxValue && pending.index > at) pending.index--;
+            it.removed = true; items.RemoveAt(at); planDirty = true;
             Free(it); if (hover == it) hover = null; if (drag == it) EndMode();
             if (fitItem == it) { fitItem = null; fit = Fit.None; }
-            Layout(); if (fit == Fit.All) Refit(false);
+            Layout(); if (fit != Fit.None) Refit(false);
+            if (items.Count == 0) Tiler.Trim();
             UpdateTitle(); dirty = true;
         }
         void Clear()
         {
+            foreach (AddBatch b in batches) b.cancelled = true;
+            batches.Clear(); ImportFailures = remainingHeaders = 0; sorting = null; CancelAhead();
             Item[] all = items.ToArray();
-            lock (loader.Lock) { foreach (Item it in all) it.removed = true; items.Clear(); SyncLoader(); }
+            foreach (Item it in all) it.removed = true;
+            items.Clear(); planDirty = true;
             foreach (Item it in all) Free(it);
+            Tiler.Trim();
             hover = null; EndMode(); fit = Fit.All; fitItem = null; UpdateTitle(); dirty = true;
         }
         static void Free(Item it)
         {
-            if (it.preview != null) { it.preview.Release(); it.preview = null; }
+            if (it.preview != null) { it.preview.Release(); it.preview = null; it.previewIsFull = false; }
             if (it.full != null) { it.full.Release(); it.full = null; }
         }
 
         void Reorder(Action<List<Item>> change)
         {
-            lock (loader.Lock) { change(items); SyncLoader(); }
+            change(items); planDirty = true;
             Layout(); if (fit != Fit.None) Refit(false); dirty = true;
         }
         void MoveTo(Item it, int index)
         {
             Reorder(delegate(List<Item> l) { l.Remove(it); l.Insert(Math.Max(0, Math.Min(index, l.Count)), it); });
         }
-        void SortByDate()
+        // Each request has its own identity. A later sort or a change to the collection invalidates it.
+        sealed class SortJob { public Item[] order; public volatile bool done; public bool failed; }
+        volatile SortJob sorting;
+        void BeginSort(bool byDate)
         {
-            Dictionary<Item, DateTime> t = new Dictionary<Item, DateTime>();
-            foreach (Item it in items) { DateTime d; try { d = File.GetLastWriteTimeUtc(it.path); } catch (Exception) { d = DateTime.MinValue; } t[it] = d; }
-            Reorder(delegate(List<Item> l) { l.Sort(delegate(Item a, Item b) { int c = t[a].CompareTo(t[b]); return c != 0 ? c : ByName(a.path, b.path); }); });
+            SortJob job = new SortJob(); job.order = items.ToArray(); sorting = job;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    Dictionary<Item, DateTime> dates = byDate ? new Dictionary<Item, DateTime>(job.order.Length) : null;
+                    if (byDate) foreach (Item it in job.order)
+                    {
+                        if (sorting != job) return;
+                        try { dates[it] = File.GetLastWriteTimeUtc(it.path); } catch (Exception) { dates[it] = DateTime.MinValue; }
+                    }
+                    Array.Sort(job.order, delegate(Item a, Item b)
+                    {
+                        int c = byDate ? dates[a].CompareTo(dates[b]) : 0;
+                        return c != 0 ? c : ByName(a.path, b.path);
+                    });
+                }
+                catch (Exception) { job.failed = true; }
+                job.done = true;
+                Win.PostMessageW(hwnd, Win.WM_APP_ADD, IntPtr.Zero, IntPtr.Zero);
+            });
+        }
+        void ApplySort()
+        {
+            SortJob job = sorting;
+            if (job == null || !job.done) return;
+            sorting = null;
+            if (job.failed) { Toast("Could not sort images"); return; }
+            Reorder(delegate(List<Item> l) { l.Clear(); l.AddRange(job.order); });
         }
 
         void UpdateTitle()
@@ -328,7 +409,7 @@ namespace ImageCanvas
             Win.SetWindowTextW(hwnd, items.Count == 0 ? AppName : items.Count == 1 ? items[0].name + " - " + AppName : items.Count + " images - " + AppName);
         }
 
-        void Layout() { Arrange(items); dirty = true; }
+        void Layout() { sorting = null; Arrange(items); dirty = true; }
         void Arrange(List<Item> list)
         {
             double pos = 0, g = gap ? (horizontal ? refH : refW) * 0.02 : 0;
@@ -372,7 +453,7 @@ namespace ImageCanvas
             dirty = true;
         }
         void FitAll() { fit = Fit.All; fitItem = null; Refit(false); }
-        void FitOne(Item it) { if (it == null) return; fit = Fit.One; fitItem = it; Refit(false); }
+        void FitOne(Item it) { if (it == null) return; fit = Fit.One; fitItem = it; planDirty = true; Refit(false); }
 
         // Zoom so that whatever is under (px, py) stays exactly there.
         void ZoomAt(double px, double py, double s, double tau)
@@ -442,19 +523,19 @@ namespace ImageCanvas
                 if (idle || dt <= 0) dt = lastDt; else { dt = Math.Min(dt, 0.25); lastDt = Math.Min(dt, 1 / 30.0); }
                 idle = false; clock += dt; frameNo++; dirty = false; animating = false;
 
+                if (bench != null) bench.BeginFrame(loader.LockWaitTicks);
                 Mark(0); if (Moving()) UploadGate.Frame(dt); else UploadGate.Idle(); TakeResults(); Mark(1);
-                if (loadReport != null) LoadStep();
-                if (bench != null) BenchStep(t0);
+                if (benchReport != null) BenchmarkStep(t0);
                 UpdateView(dt); UpdateItems(dt);
                 if (mode == Mode.Reorder) UpdateReorder(dt);
                 Mark(2); UpdateHover(); Mark(3);
                 PlanLoading(); Mark(4);
+                if (benchReport != null && bench == null) SampleLoading();
                 Draw(dt); Mark(5);
                 if (toast != null) animating = true;
-                if (bench != null) { animating = true; bench.Cpu((Stopwatch.GetTimestamp() - t0) / freq); }
-                if (!r.End()) Recover();
-                if (bench != null) bench.Drawn();
-                if (bench != null) { if (items.Count > 0) bench.Check(freq, clock - benchStart); }
+                bool ok = r.End();
+                if (benchReport != null) BenchmarkEnd(ok && r.Presented);
+                if (!ok) Recover();
             }
             finally { inFrame = false; }
         }
@@ -505,7 +586,7 @@ namespace ImageCanvas
             if (j == i) while (j > 0 && c < Mid(items[j - 1])) j--;
             if (j != i)
             {
-                lock (loader.Lock) { items.RemoveAt(i); items.Insert(j, drag); SyncLoader(); }
+                items.RemoveAt(i); items.Insert(j, drag); planDirty = true;
                 Layout(); animating = true;
             }
         }
@@ -532,69 +613,159 @@ namespace ImageCanvas
         }
         bool Within(Rc a, double margin) { double mw = r.Width * margin, mh = r.Height * margin; return a.x1 > -mw && a.y1 > -mh && a.x0 < r.Width + mw && a.y0 < r.Height + mh; }
 
-        // Decides which images need full resolution right now and frees what has not been needed for longest.
+        // Keep overview textures predictable. Sorting and building a work list is only
+        // needed when eligibility changes, never on each worker wakeup.
+        bool planDirty = true;
+        readonly List<Item> candidates = new List<Item>(), cached = new List<Item>(), visible = new List<Item>();
+        static readonly Comparison<Item> ByPriority = delegate(Item a, Item b) { return a.priority.CompareTo(b.priority); };
+        static readonly Comparison<Item> ByAge = delegate(Item a, Item b) { return a.lastUsed.CompareTo(b.lastUsed); };
+
+        static bool NeedsDetail(Item it, double side, int cap)
+        {
+            int native = Math.Max(it.srcW, it.srcH);
+            int have = it.preview == null ? Math.Min(native, cap) : Math.Max(it.preview.w, it.preview.h);
+            // Don't let the normal 5% dead band absorb a 1:1 zoom.
+            return have < native && (side >= native - .001 || side > have * (it.wantFull ? .95 : 1.05));
+        }
+
         void PlanLoading()
         {
-            bool wake = false; long planned = 0; double cx = r.Width / 2.0, cy = r.Height / 2.0;
-            foreach (Item it in items)
+            List<Item> hoverItems = ahead != null && ahead.ready ? ahead.items : null;
+            int n = items.Count + (hoverItems == null ? 0 : hoverItems.Count);
+            int committed = items.Count + remainingHeaders;
+            int cap = Loader.PreviewCap(committed, r.VramBudget);
+            long allowance = r.VramBudget / 3;
+            long perPreview = Tiler.Estimate(cap, cap);
+            int slots = (int)Math.Min(items.Count, allowance / perPreview);
+            int hoverCap = 0;
+            if (hoverItems != null)
             {
-                Rc a = Screen(it), z = Target(it);
-                bool on = Within(a, 0) || Within(z, 0), nearNow = Within(a, .5), nearSoon = Within(z, .5);
-                double dx = Math.Max(0, Math.Max(z.x0 - cx, cx - z.x1)), dy = Math.Max(0, Math.Max(z.y0 - cy, cy - z.y1));
-                it.priority = dx + dy; it.onScreen = on;
-                bool want = false;
-                if ((nearNow || nearSoon) && !it.previewIsFull)
+                // A speculative drag must never shrink previews on the current canvas.
+                long spare = allowance - slots * perPreview;
+                int count = ahead.files.Count;
+                hoverCap = Math.Min(Loader.PreviewCap(committed + count, r.VramBudget), Loader.PreviewCap(count, spare * 3));
+                slots += (int)Math.Min(hoverItems.Count, spare / Tiler.Estimate(hoverCap, hoverCap));
+            }
+            double cx = r.Width / 2.0, cy = r.Height / 2.0;
+            candidates.Clear(); cached.Clear(); visible.Clear();
+            for (int i = 0; i < n; i++)
+            {
+                bool hovering = i >= items.Count;
+                Item it = hovering ? hoverItems[i - items.Count] : items[i];
+                int size = hovering ? hoverCap : cap;
+                if (it.cap != size)
                 {
-                    double have = it.preview != null ? Math.Max(it.preview.w, it.preview.h) : 960;
-                    want = Math.Max(nearNow ? Math.Max(a.x1 - a.x0, a.y1 - a.y0) : 0, nearSoon ? Math.Max(z.x1 - z.x0, z.y1 - z.y0) : 0) > have * 1.05;
-                    if (want)
+                    it.cap = size; planDirty = true;
+                    if (it.preview != null && Math.Max(it.preview.w, it.preview.h) > size)
                     {
-                        long b = Loader.FullBytes(it, r.VramBudget);
-                        if (planned > 0 && planned + b > r.VramBudget) want = false; else planned += b;
+                        it.preview.Release(); it.preview = null; it.previewIsFull = false;
                     }
                 }
-                if (want) it.lastUsed = frameNo;
-                if (want && !it.wantFull && it.full == null) wake = true;
-                it.wantFull = want;
+                bool eligible;
+                if (hovering)
+                {
+                    it.priority = 3e12 + i;
+                    eligible = NeedsDetail(it, Math.Max(it.tw, it.th) * aheadScale, size);
+                }
+                else
+                {
+                    Rc a = Screen(it), z = Target(it);
+                    bool target = Within(z, 0), current = Within(a, 0);
+                    bool nearNow = Within(a, .5), nearSoon = Within(z, .5);
+                    bool on = current || target;
+                    if (it.onScreen != on) { it.onScreen = on; planDirty = true; }
+                    double dx = Math.Max(0, Math.Max(z.x0 - cx, cx - z.x1)), dy = Math.Max(0, Math.Max(z.y0 - cy, cy - z.y1));
+                    it.priority = fit == Fit.One && it == fitItem ? -1 :
+                        (target ? 0 : current ? 1e12 : 2e12) + dx + dy;
+                    double side = Math.Max(nearNow ? Math.Max(a.x1 - a.x0, a.y1 - a.y0) : 0,
+                        nearSoon ? Math.Max(z.x1 - z.x0, z.y1 - z.y0) : 0);
+                    eligible = NeedsDetail(it, side, cap);
+                }
+                it.candidate = eligible && !it.failed;
+                if (it.candidate) candidates.Add(it);
+                if (it.onScreen || slots < n) visible.Add(it);
             }
-            if (wake) loader.Wake();
+
+            // Only exceptionally large collections can exhaust even the 32 px tier.
+            if (slots < n) visible.Sort(ByPriority);
+            long planned = 0;
+            for (int i = 0; i < n; i++)
+            {
+                Item it = slots < n ? visible[i] : i < items.Count ? items[i] : hoverItems[i - items.Count];
+                bool keep = i < slots;
+                if (keep != it.wantPreview)
+                {
+                    it.wantPreview = keep; planDirty = true;
+                    if (!keep) { Free(it); it.candidate = false; }
+                }
+                if (!keep) continue;
+                int pw, ph; Loader.PreviewDimensions(it, it.cap, out pw, out ph);
+                planned += Tiler.Estimate(pw, ph);
+            }
+
+            if (candidates.Count > 1) candidates.Sort(ByPriority);
+            long speculative = 0;
+            foreach (Item it in candidates)
+            {
+                long bytes = Loader.FullBytes(it, r.VramBudget);
+                if (!it.wantPreview || planned + bytes > r.VramBudget || (!it.placed && speculative + bytes > (1L << 30)))
+                { it.candidate = false; continue; }
+                planned += bytes;
+                if (!it.placed) speculative += bytes;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                Item it = i < items.Count ? items[i] : hoverItems[i - items.Count];
+                if (it.wantFull != it.candidate) { it.wantFull = it.candidate; planDirty = true; }
+                if (it.wantFull) it.lastUsed = frameNo;
+                else if (it.full != null) { cached.Add(it); planned += it.full.bytes; }
+            }
+            if (planned > r.VramBudget)
+            {
+                cached.Sort(ByAge);
+                foreach (Item it in cached)
+                {
+                    if (planned <= r.VramBudget) break;
+                    planned -= it.full.bytes; it.full.Release(); it.full = null; planDirty = true;
+                }
+            }
+            if (!planDirty) return;
+            planDirty = false;
+            if (slots == n && visible.Count > 1) visible.Sort(ByPriority);
+            foreach (Item it in visible) loader.Queue(it, true);
+            foreach (Item it in candidates) loader.Queue(it, false);
+            if (slots == n) foreach (Item it in items) if (!it.onScreen) loader.Queue(it, true);
+            if (!loader.Submit()) planDirty = dirty = true;
         }
 
         void TakeResults()
         {
             results.Clear();
-            if (!loader.Take(results)) return;
+            if (!loader.Take(results, frameNo)) { dirty |= loader.HaveResults; return; }
+            if (hwnd != IntPtr.Zero && loader.CpuBytes == 0) Win.SetTimer(hwnd, (IntPtr)2, 1500, IntPtr.Zero);
             List<string> failed = null;
             foreach (LoadResult x in results)
             {
                 Item it = x.item;
-                if (x.error != null)
-                {
-                    it.failed = true;
-                    if (!it.placed) continue; // still hovering; reported when dropped
-                    if (failed == null) failed = new List<string>(); failed.Add(it.path);
-                    continue;
-                }
-                if (x.preview != null) { it.preview = x.preview; it.alpha = x.alpha; it.previewIsFull = x.previewIsFull; it.previewFade = 0; }
-                if (x.full != null) { it.full = x.full; it.fullFade = 0; it.lastUsed = frameNo; }
+                // Rejected textures just freed reservations. Reconsider any blocked work.
+                if (x.preview != null || x.full != null) planDirty = true;
+                if (it.removed) continue;
+                // A viewport, thumbnail tier or graphics device may have changed during a job.
+                if (!it.failed && ((it.wantPreview && it.preview == null && !it.busyPreview) ||
+                    (it.wantFull && it.full == null && !it.busyFull))) planDirty = true;
+                if (x.error == null || !it.placed) continue;
+                if (failed == null) failed = new List<string>(); failed.Add(it.path);
             }
             if (failed != null) CouldNotOpen(failed);
-            long total = 0; foreach (Item it in items) if (it.full != null) total += it.full.bytes;
-            while (total > r.VramBudget)
-            {
-                Item old = null;
-                foreach (Item it in items) if (it.full != null && !it.wantFull && (old == null || it.lastUsed < old.lastUsed)) old = it;
-                if (old == null) break;
-                total -= old.full.bytes; old.full.Release(); old.full = null;
-            }
         }
 
         void Recover()
         {
             // The graphics driver was reset or updated: rebuild everything. The images are simply loaded again.
             loader.SetDevice(null, 0);
-            foreach (Item it in items) Free(it);
-            if (ahead != null && ahead.ready) foreach (Item it in ahead.items) Free(it);
+            foreach (Item it in items) { Free(it); it.failed = false; }
+            if (ahead != null && ahead.ready) foreach (Item it in ahead.items) { Free(it); it.failed = false; }
             ui.Reset(); r.Dispose();
             RECT rc; Win.GetClientRect(hwnd, out rc);
             Exception last = null;
@@ -604,7 +775,7 @@ namespace ImageCanvas
                 catch (Exception e) { last = e; r.Dispose(); Thread.Sleep(250); }
             }
             if (last != null) throw last;
-            loader.SetDevice(r.device, r.VramBudget); dirty = true;
+            loader.SetDevice(r.device, r.VramBudget); planDirty = dirty = true;
         }
 
         // ---------------------------------------------------------------- drawing
@@ -619,11 +790,15 @@ namespace ImageCanvas
             r.Quad(Ps.Grid, IntPtr.Zero, 0, 0, r.Width, r.Height, 0, 0, 0, 0, 0, 0, 0, 0, Color4.White(1), 0, 0, 0, 0);
 
             Item focus = Focus(); double zoom = focus == null ? 0 : focus.w / focus.dispW * cur.s;
-            bool snap = !viewMoving && focus != null && Math.Abs(zoom - 1) < 1e-6; // exact pixels at 100 %
+            // At native scale align the origin only. Rounding the far edge independently loses odd pixels.
             foreach (Item it in items)
             {
                 Rc a = Screen(it);
-                if (snap) { a.x0 = Math.Round(a.x0); a.y0 = Math.Round(a.y0); a.x1 = Math.Round(a.x1); a.y1 = Math.Round(a.y1); }
+                if (!viewMoving && Math.Abs(a.x1 - a.x0 - it.dispW) < .001 && Math.Abs(a.y1 - a.y0 - it.dispH) < .001)
+                {
+                    a.x0 = Math.Round(a.x0); a.y0 = Math.Round(a.y0);
+                    a.x1 = a.x0 + it.dispW; a.y1 = a.y0 + it.dispH;
+                }
                 if (a.x1 <= 0 || a.y1 <= 0 || a.x0 >= r.Width || a.y0 >= r.Height) continue;
                 DrawItem(it, a, it == drag && mode == Mode.Reorder ? .35f : 1);
             }
@@ -662,11 +837,17 @@ namespace ImageCanvas
             }
         }
 
+        static bool UseFull(Item it, Rc a)
+        {
+            return it.full != null && (it.preview == null ||
+                Math.Max(a.x1 - a.x0, a.y1 - a.y0) > Math.Max(it.preview.w, it.preview.h) * .9);
+        }
+
         void DrawItem(Item it, Rc a, float alpha)
         {
             if (it.preview == null || it.previewFade < 1) r.Solid(a.x0, a.y0, a.x1, a.y1, new Color4(it.failed ? 0x4A2A2E : 0x2C2C32, alpha));
             if (it.preview == null && it.full == null) return;
-            bool useFull = it.full != null && (it.preview == null || Math.Max(a.x1 - a.x0, a.y1 - a.y0) > Math.Max(it.preview.w, it.preview.h) * .9);
+            bool useFull = UseFull(it, a);
             if (it.preview != null && (!useFull || it.fullFade < 1)) DrawSet(it, it.preview, a, alpha * it.previewFade, it.previewIsFull);
             if (useFull) DrawSet(it, it.full, a, alpha * it.fullFade, true);
         }
@@ -733,6 +914,15 @@ namespace ImageCanvas
             dirty = true;
         }
 
+        // A common dialog or menu owns the message loop while it is open. Service
+        // dirty frames on a timer instead of presenting on every worker notification.
+        void Modal(bool active)
+        {
+            inModal = active;
+            if (active) Win.SetTimer(hwnd, (IntPtr)1, 8, IntPtr.Zero);
+            else Win.KillTimer(hwnd, (IntPtr)1);
+        }
+
         void OpenDialog()
         {
             const int Cap = 1 << 18; OPENFILENAME o = new OPENFILENAME(); o.lStructSize = Marshal.SizeOf(typeof(OPENFILENAME)); o.hwndOwner = hwnd;
@@ -741,7 +931,7 @@ namespace ImageCanvas
             o.Flags = 0x00080000 | 0x200 | 0x1000 | 0x800 | 0x4 | 0x8; // explorer style, multi-select, must exist, keep current folder
             try
             {
-                inModal = true;
+                Modal(true);
                 if (!Win.GetOpenFileNameW(ref o)) return;
                 List<string> parts = new List<string>(); char* p = (char*)o.lpstrFile;
                 while (*p != 0) { string s = new string(p); parts.Add(s); p += s.Length + 1; }
@@ -753,7 +943,7 @@ namespace ImageCanvas
                     AddFiles(f, int.MaxValue);
                 }
             }
-            finally { inModal = false; Marshal.FreeHGlobal(o.lpstrFile); }
+            finally { Modal(false); Marshal.FreeHGlobal(o.lpstrFile); }
         }
 
         void Paste()
@@ -775,9 +965,9 @@ namespace ImageCanvas
                 else Win.AppendMenuW(m, (int)entries[i + 1] < 0 ? 1u : 0u, (IntPtr)Math.Abs((int)entries[i + 1]), s);
             }
             POINT p; p.x = x; p.y = y; Win.ClientToScreen(hwnd, ref p);
-            inModal = true;
+            Modal(true);
             try { return Win.TrackPopupMenuEx(m, 0x100 | 0x2, p.x, p.y, hwnd, IntPtr.Zero); }
-            finally { inModal = false; Win.DestroyMenu(m); dirty = true; }
+            finally { Modal(false); Win.DestroyMenu(m); dirty = true; }
         }
         void SortMenu()
         {
@@ -786,8 +976,7 @@ namespace ImageCanvas
         }
         void Sort(int c)
         {
-            if (c == 1) Reorder(delegate(List<Item> l) { l.Sort(delegate(Item a, Item b) { return ByName(a.path, b.path); }); });
-            if (c == 2) SortByDate();
+            if (c == 1 || c == 2) BeginSort(c == 2);
             if (c == 3) Reorder(delegate(List<Item> l) { l.Reverse(); });
         }
         void ContextMenu(int x, int y)
@@ -796,7 +985,7 @@ namespace ImageCanvas
             if (it == null)
             {
                 int on = items.Count > 1 ? 1 : -1, any = items.Count > 0 ? 1 : -1;
-                int c = Menu(x, y, "Open images…\tCtrl+O", 10, "Paste files\tCtrl+V", 11, "-", 0, "Sort by name", 1 * on, "Sort by date modified", 2 * on, "Reverse order", 3 * on, "-", 0, "Fit all\tF", 12 * any, "Remove all images", 13 * any);
+                int c = Menu(x, y, "Open images…\tCtrl+O", 10, "Paste files\tCtrl+V", 11, "-", 0, "Sort by name", 1 * on, "Sort by date modified", 2 * on, "Reverse order", 3 * on, "-", 0, "Fit all\tF", 12 * any, "Remove all images", ImportsPending ? 13 : 13 * any);
                 if (c == 10) OpenDialog(); else if (c == 11) Paste(); else if (c == 12) FitAll(); else if (c == 13) Clear(); else Sort(c);
                 return;
             }
@@ -915,16 +1104,24 @@ namespace ImageCanvas
                 case Win.WM_SIZE:
                     if ((long)w != 1 && r.device != null)
                     {
-                        r.Resize((int)((long)l & 0xFFFF), (int)(((long)l >> 16) & 0xFFFF));
+                        if (!r.Resize((int)((long)l & 0xFFFF), (int)(((long)l >> 16) & 0xFFFF)))
+                        { Recover(); Refit(true); return IntPtr.Zero; }
                         if (items.Count == 0) { cur.x = tgt.x = r.Width / 2.0; cur.y = tgt.y = r.Height / 2.0; }
                         Refit(true); if (loader != null) { r.WaitForFrame(); Frame(); }
                     }
                     return IntPtr.Zero;
-                case Win.WM_ENTERSIZEMOVE: inModal = true; Win.SetTimer(hwnd, (IntPtr)1, 8, IntPtr.Zero); return IntPtr.Zero;
-                case Win.WM_EXITSIZEMOVE: inModal = false; Win.KillTimer(hwnd, (IntPtr)1); return IntPtr.Zero;
-                case Win.WM_TIMER: if (dirty || animating) { r.WaitForFrame(); Frame(); } return IntPtr.Zero;
-                case Win.WM_APP_ADD: TakeBatches(); if (inModal) Frame(); return IntPtr.Zero;
-                case Win.WM_APP_LOADED: dirty = true; if (inModal) Frame(); return IntPtr.Zero;
+                case Win.WM_ENTERSIZEMOVE: Modal(true); return IntPtr.Zero;
+                case Win.WM_EXITSIZEMOVE: Modal(false); return IntPtr.Zero;
+                case Win.WM_TIMER:
+                    if ((long)w == 2)
+                    {
+                        Win.KillTimer(hwnd, (IntPtr)2);
+                        if (loader.CpuBytes == 0) Tiler.Trim();
+                    }
+                    if (inModal && (long)w == 1 && (dirty || animating) && !Win.IsIconic(hwnd)) { r.WaitForFrame(); Frame(); }
+                    return IntPtr.Zero;
+                case Win.WM_APP_ADD: TakeBatches(); return IntPtr.Zero;
+                case Win.WM_APP_LOADED: dirty = true; return IntPtr.Zero;
                 case Win.WM_DPICHANGED:
                     {
                         ui.SetScale(((long)w & 0xFFFF) / 96f); RECT* n = (RECT*)l;
@@ -953,9 +1150,9 @@ namespace ImageCanvas
             AddBatch b = ahead;
             bool same = b != null && b.paths.Length == files.Length;
             for (int i = 0; same && i < files.Length; i++) same = files[i] == b.paths[i];
-            if (!same) { CancelAhead(); AddFiles(files, dropIndex); return; }
-            b.index = dropIndex; b.dropped = true;
-            if (b.ready) Insert(b); else ahead = null; // otherwise it is inserted as soon as the headers are read
+            if (!same || (b.ready && ImportsPending)) { CancelAhead(); AddFiles(files, dropIndex); return; }
+            ahead = null; b.index = dropIndex; batches.Add(b);
+            TakeBatches();
         }
         void TrackDrop(POINTL pt)
         {
@@ -973,93 +1170,10 @@ namespace ImageCanvas
         int IDropTarget.Drop(ComTypes.IDataObject data, uint keys, POINTL pt, ref uint effect)
         {
             dropping = false; dirty = true; effect &= 1;
-            try { TrackDrop(pt); string[] f = Files(data); if (f != null) DropFiles(f); } catch (Exception e) { Toast("Drop failed: " + e.Message); }
+            try { TrackDrop(pt); string[] f = Files(data); if (f != null) DropFiles(f); else CancelAhead(); }
+            catch (Exception e) { CancelAhead(); Toast("Drop failed: " + e.Message); }
             return 0;
         }
 
-        // ---------------------------------------------------------------- loading test (--bench-load report.txt [hover=milliseconds] files...)
-
-        string loadReport; string[] loadFiles; double loadHover; long loadStart; readonly double[] reached = new double[5]; readonly double loadBegin = 0.5;
-        void LoadStep()
-        {
-            animating = true; long now = Stopwatch.GetTimestamp();
-            if (loadStart == 0)
-            {
-                if (clock > loadBegin && ahead == null && loadHover > 0) ahead = Prepare(loadFiles, 0, false);
-                if (clock > loadBegin + loadHover) { loadStart = now; DropFiles(loadFiles); }
-                return;
-            }
-            double ms = (now - loadStart) / freq * 1000; int seen = 0, on = 0, want = 0, full = 0;
-            foreach (Item it in items) { if (it.onScreen) on++; if (it.onScreen && (it.preview != null || it.full != null || it.failed)) seen++; if (it.wantFull) want++; if (it.wantFull && it.full != null) full++; }
-            if (items.Count == 0 || on == 0) return;
-            if (reached[0] == 0) reached[0] = ms;
-            if (reached[1] == 0 && seen > 0) reached[1] = ms;
-            if (reached[2] == 0 && seen == on) reached[2] = ms;
-            if (reached[3] == 0 && seen == on && want == full && !viewMoving) reached[3] = ms;
-            if (reached[3] == 0 && ms < 20000) return;
-            File.WriteAllText(loadReport, string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0} images: frames appear {1:F0} ms, first picture {2:F0} ms, all visible pictures {3:F0} ms, all sharp {4:F0} ms ({5} at full resolution)\r\n", items.Count, reached[0], reached[1], reached[2], reached[3], full) + Stats.Report());
-            loadReport = null; Win.PostMessageW(hwnd, Win.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-        }
-
-        // ---------------------------------------------------------------- smoothness test (--bench seconds report.txt files...)
-
-        // The images are dropped one second after start-up: Windows itself delays a few frames while a window opens.
-        double benchStart = -1; string[] benchFiles;
-        void BenchStep(long now)
-        {
-            if (benchFiles != null && clock > 1) { AddFiles(benchFiles, 0); benchFiles = null; }
-            if (items.Count == 0) return;
-            if (benchStart < 0) benchStart = clock;
-            double t = clock - benchStart; bench.Tick(now);
-            if (t > bench.Seconds) { bench.Save(freq, r, items, shownAt, readyAt); bench = null; Win.PostMessageW(hwnd, Win.WM_CLOSE, IntPtr.Zero, IntPtr.Zero); return; }
-            mouseIn = true; mx = (int)((0.5 - 0.5 * Math.Cos(t * 2.3)) * r.Width); my = (int)(t * 2) % 2 == 0 ? r.Height - (int)(36 * ui.S) : r.Height / 2;
-            View all = FitView(null); Item last = items[items.Count - 1];
-            double end = horizontal ? last.tx + last.tw : last.ty + last.th, p = (0.5 - 0.5 * Math.Cos(t * 0.9)) * end;
-            cur.s = all.s * Math.Exp((0.5 - 0.5 * Math.Cos(t * 1.7)) * Math.Log(Math.Max(2, 1.5 / (all.s * MinUnits()))));
-            cur.x = r.Width / 2.0 - (horizontal ? p : 0) * cur.s; cur.y = r.Height / 2.0 - (horizontal ? 0 : p) * cur.s; tgt = cur; viewMoving = false; fit = Fit.None;
-        }
-    }
-
-    sealed class Bench
-    {
-        public readonly double Seconds; readonly string file; readonly List<double> cpu = new List<double>(100000); readonly List<long> ticks = new List<long>(100000);
-        public Bench(double s, string f) { Seconds = s; file = f; }
-        // Notes every late frame with its cause: handing it to Windows, waiting for the display, or handling messages in between.
-        long drawn, waited; readonly System.Text.StringBuilder lateLog = new System.Text.StringBuilder();
-        public void Drawn() { drawn = Stopwatch.GetTimestamp(); }
-        public void Waited() { waited = Stopwatch.GetTimestamp(); }
-        public void Tick(long t)
-        {
-            double f = Stopwatch.Frequency / 1000.0;
-            if (ticks.Count > 0 && (t - ticks[ticks.Count - 1]) / f > 6 && lateLog.Length < 2000)
-                lateLog.AppendFormat(System.Globalization.CultureInfo.InvariantCulture, "  frame {0}: {1:F1} ms (present {2:F2}, wait for display {3:F2}, messages {4:F2})\r\n", ticks.Count, (t - ticks[ticks.Count - 1]) / f,
-                    (drawn - marks[6]) / f, (waited - drawn) / f, (t - waited) / f);
-            ticks.Add(t);
-        }
-        // Records how long each step of a frame took and keeps the details of slow ones.
-        static readonly string[] Names = { "results", "view", "hover", "plan", "draw", "submit" };
-        readonly long[] marks = new long[7]; readonly System.Text.StringBuilder slow = new System.Text.StringBuilder(); int slowCount;
-        public void Mark(int i) { marks[i] = Stopwatch.GetTimestamp(); }
-        public void Check(double freq, double at)
-        {
-            if ((marks[6] - marks[0]) / freq < 0.002 || slowCount++ >= 40) return;
-            slow.AppendFormat(System.Globalization.CultureInfo.InvariantCulture, "  at {0:F2} s:", at);
-            for (int i = 0; i < 6; i++) slow.AppendFormat(System.Globalization.CultureInfo.InvariantCulture, " {0} {1:F2}", Names[i], (marks[i + 1] - marks[i]) / freq * 1000);
-            slow.Append("\r\n");
-        }
-        public void Cpu(double s) { cpu.Add(s * 1000); }
-        public void Save(double freq, Renderer r, List<Item> items, double shown, double usable)
-        {
-            List<double> gaps = new List<double>(); for (int i = 1; i < ticks.Count; i++) gaps.Add((ticks[i] - ticks[i - 1]) / freq * 1000);
-            double sum = 0; foreach (double g in gaps) sum += g;
-            List<double> sorted = new List<double>(gaps); sorted.Sort(); double med = sorted[sorted.Count / 2]; int late = 0; foreach (double g in gaps) if (g > med * 1.5) late++;
-            cpu.Sort(); int full = 0, pre = 0; foreach (Item it in items) { if (it.full != null) full++; if (it.preview != null) pre++; }
-            File.WriteAllText(file, string.Format(System.Globalization.CultureInfo.InvariantCulture, "start-up       window after {0:F0} ms, ready to use after {1:F0} ms\r\n", shown, usable) + string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                "gpu            {0}\r\nwindow         {1} x {2}\r\nimages         {3} ({4} previews, {5} at full resolution at the end)\r\nframes         {6} in {7:F1} s = {8:F1} fps\r\n" +
-                "frame interval median {9:F2} ms, 99% {10:F2} ms, 99.9% {11:F2} ms, worst {12:F2} ms\r\nlate frames    {13} (more than 1.5x the median interval)\r\n" +
-                "cpu per frame  median {14:F3} ms, 99% {15:F3} ms, worst {16:F3} ms\r\ngarbage coll.  {17} / {18} / {19}\r\n",
-                r.AdapterName, r.Width, r.Height, items.Count, pre, full, gaps.Count, sum / 1000, gaps.Count / (sum / 1000), med, sorted[(int)(sorted.Count * .99)], sorted[(int)(sorted.Count * .999)], sorted[sorted.Count - 1],
-                late, cpu[cpu.Count / 2], cpu[(int)(cpu.Count * .99)], cpu[cpu.Count - 1], GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2)) + "frames over 2 ms of CPU time: " + slowCount + " (steps in ms)\r\n" + slow + "late frames in detail:\r\n" + lateLog);
-        }
     }
 }
