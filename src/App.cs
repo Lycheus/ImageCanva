@@ -264,6 +264,7 @@ namespace ImageCanvas
                 ahead.ready = true;
                 LoadAhead(ahead);
             }
+            if (!ImportsPending && sortWhenImported != null) BeginSort((bool)sortWhenImported);
             ApplySort();
         }
 
@@ -278,7 +279,7 @@ namespace ImageCanvas
                 bool first = items.Count == 0;
                 if (first) { refW = b.items[0].dispW; refH = b.items[0].dispH; }
                 int at = Math.Max(0, Math.Min(b.index, items.Count));
-                items.InsertRange(at, b.items);
+                items.InsertRange(at, b.items); collection++;
                 // Preserve the order of drops at the same gap, including drops on an empty canvas.
                 foreach (AddBatch pending in batches)
                     if (pending.index != int.MaxValue && pending.index >= at) pending.index += b.items.Count;
@@ -335,7 +336,7 @@ namespace ImageCanvas
             if (at < 0) return;
             foreach (AddBatch pending in batches)
                 if (pending.index != int.MaxValue && pending.index > at) pending.index--;
-            it.removed = true; items.RemoveAt(at); planDirty = true;
+            it.removed = true; items.RemoveAt(at); collection++; planDirty = true;
             Free(it); if (hover == it) hover = null; if (drag == it) EndMode();
             if (fitItem == it) { fitItem = null; fit = Fit.None; }
             Layout(); if (fit != Fit.None) Refit(false);
@@ -345,7 +346,7 @@ namespace ImageCanvas
         void Clear()
         {
             foreach (AddBatch b in batches) b.cancelled = true;
-            batches.Clear(); ImportFailures = remainingHeaders = 0; sorting = null; CancelAhead();
+            batches.Clear(); ImportFailures = remainingHeaders = 0; CancelSort(); collection++; CancelAhead();
             Item[] all = items.ToArray();
             foreach (Item it in all) it.removed = true;
             items.Clear(); planDirty = true;
@@ -356,24 +357,31 @@ namespace ImageCanvas
         static void Free(Item it)
         {
             if (it.preview != null) { it.preview.Release(); it.preview = null; it.previewIsFull = false; }
+            it.shrink = false;
             if (it.full != null) { it.full.Release(); it.full = null; }
         }
 
         void Reorder(Action<List<Item>> change)
         {
-            change(items); planDirty = true;
+            CancelSort(); // an order made by hand wins over a sort that is still running
+            change(items); collection++; planDirty = true;
             Layout(); if (fit != Fit.None) Refit(false); dirty = true;
         }
         void MoveTo(Item it, int index)
         {
             Reorder(delegate(List<Item> l) { l.Remove(it); l.Insert(Math.Max(0, Math.Min(index, l.Count)), it); });
         }
-        // Each request has its own identity. A later sort or a change to the collection invalidates it.
-        sealed class SortJob { public Item[] order; public volatile bool done; public bool failed; }
+        // Sorting works on a snapshot. If images were added or removed in the meantime it simply starts again, and a sort
+        // requested during an import is repeated once everything has arrived.
+        sealed class SortJob { public Item[] order; public bool byDate; public int collection; public volatile bool done; public bool failed; }
         volatile SortJob sorting;
+        bool? sortWhenImported;
+        int collection; // changes whenever images are added, removed or moved
+        void CancelSort() { sorting = null; sortWhenImported = null; }
         void BeginSort(bool byDate)
         {
-            SortJob job = new SortJob(); job.order = items.ToArray(); sorting = job;
+            SortJob job = new SortJob(); job.order = items.ToArray(); job.byDate = byDate; job.collection = collection; sorting = job;
+            sortWhenImported = ImportsPending ? byDate : (bool?)null;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
@@ -400,8 +408,10 @@ namespace ImageCanvas
             SortJob job = sorting;
             if (job == null || !job.done) return;
             sorting = null;
-            if (job.failed) { Toast("Could not sort images"); return; }
-            Reorder(delegate(List<Item> l) { l.Clear(); l.AddRange(job.order); });
+            if (job.failed) { sortWhenImported = null; Toast("Could not sort images"); return; }
+            if (job.collection != collection) { BeginSort(job.byDate); return; }
+            items.Clear(); items.AddRange(job.order); collection++; planDirty = true;
+            Layout(); if (fit != Fit.None) Refit(false);
         }
 
         void UpdateTitle()
@@ -409,7 +419,7 @@ namespace ImageCanvas
             Win.SetWindowTextW(hwnd, items.Count == 0 ? AppName : items.Count == 1 ? items[0].name + " - " + AppName : items.Count + " images - " + AppName);
         }
 
-        void Layout() { sorting = null; Arrange(items); dirty = true; }
+        void Layout() { Arrange(items); dirty = true; }
         void Arrange(List<Item> list)
         {
             double pos = 0, g = gap ? (horizontal ? refH : refW) * 0.02 : 0;
@@ -586,7 +596,7 @@ namespace ImageCanvas
             if (j == i) while (j > 0 && c < Mid(items[j - 1])) j--;
             if (j != i)
             {
-                items.RemoveAt(i); items.Insert(j, drag); planDirty = true;
+                CancelSort(); items.RemoveAt(i); items.Insert(j, drag); collection++; planDirty = true;
                 Layout(); animating = true;
             }
         }
@@ -628,6 +638,45 @@ namespace ImageCanvas
             return have < native && (side >= native - .001 || side > have * (it.wantFull ? .95 : 1.05));
         }
 
+        void SetCap(Item it, int size)
+        {
+            if (it.cap == size && it.capBytes != 0) return;
+            int w, h; Loader.PreviewDimensions(it, size, out w, out h);
+            it.cap = size; it.capBytes = Tiler.Estimate(w, h); planDirty = true;
+        }
+
+        // Pictures already on the canvas stay visible when the collection grows. Only when the overview no longer fits
+        // are previews replaced by smaller ones: as few as possible, farthest from the view first. Returns its size.
+        long PlanOverview(int cap, long allowance)
+        {
+            long total = 0, saved = 0;
+            foreach (Item it in items)
+            {
+                SetCap(it, cap);
+                if (it.preview == null || it.failed || Math.Max(it.preview.w, it.preview.h) <= cap) it.shrink = false;
+                total += it.preview != null && !it.shrink ? it.preview.bytes : it.capBytes;
+                if (it.shrink) saved += it.preview.bytes - it.capBytes;
+            }
+            if (total > allowance)
+            {
+                larger.Clear();
+                foreach (Item it in items)
+                    if (it.preview != null && !it.shrink && !it.failed && it.preview.bytes > it.capBytes && Math.Max(it.preview.w, it.preview.h) > cap) larger.Add(it);
+                larger.Sort(ByPriority);
+                for (int i = larger.Count - 1; i >= 0 && total > allowance; i--)
+                {
+                    larger[i].shrink = true; planDirty = true; total -= larger[i].preview.bytes - larger[i].capBytes;
+                }
+            }
+            else if (saved > 0 && total + saved <= allowance)
+            {
+                foreach (Item it in items) it.shrink = false; // enough was removed meanwhile, keep what is there
+                total += saved; planDirty = true;
+            }
+            return total;
+        }
+        readonly List<Item> larger = new List<Item>();
+
         void PlanLoading()
         {
             List<Item> hoverItems = ahead != null && ahead.ready ? ahead.items : null;
@@ -637,11 +686,12 @@ namespace ImageCanvas
             long allowance = r.VramBudget / 3;
             long perPreview = Tiler.Estimate(cap, cap);
             int slots = (int)Math.Min(items.Count, allowance / perPreview);
+            long overview = PlanOverview(cap, allowance);
             int hoverCap = 0;
             if (hoverItems != null)
             {
                 // A speculative drag must never shrink previews on the current canvas.
-                long spare = allowance - slots * perPreview;
+                long spare = Math.Max(0, allowance - Math.Max(slots * perPreview, overview));
                 int count = ahead.files.Count;
                 hoverCap = Math.Min(Loader.PreviewCap(committed + count, r.VramBudget), Loader.PreviewCap(count, spare * 3));
                 slots += (int)Math.Min(hoverItems.Count, spare / Tiler.Estimate(hoverCap, hoverCap));
@@ -653,12 +703,12 @@ namespace ImageCanvas
                 bool hovering = i >= items.Count;
                 Item it = hovering ? hoverItems[i - items.Count] : items[i];
                 int size = hovering ? hoverCap : cap;
-                if (it.cap != size)
+                if (hovering)
                 {
-                    it.cap = size; planDirty = true;
+                    SetCap(it, size); // not on the canvas yet, so nothing visible is lost by dropping a larger preview
                     if (it.preview != null && Math.Max(it.preview.w, it.preview.h) > size)
                     {
-                        it.preview.Release(); it.preview = null; it.previewIsFull = false;
+                        it.preview.Release(); it.preview = null; it.previewIsFull = false; planDirty = true;
                     }
                 }
                 bool eligible;
@@ -699,8 +749,8 @@ namespace ImageCanvas
                     if (!keep) { Free(it); it.candidate = false; }
                 }
                 if (!keep) continue;
-                int pw, ph; Loader.PreviewDimensions(it, it.cap, out pw, out ph);
-                planned += Tiler.Estimate(pw, ph);
+                if (it.preview != null) planned += it.preview.bytes;
+                if (it.preview == null || it.shrink) planned += it.capBytes; // both exist for a moment while replacing
             }
 
             if (candidates.Count > 1) candidates.Sort(ByPriority);
@@ -752,7 +802,7 @@ namespace ImageCanvas
                 if (x.preview != null || x.full != null) planDirty = true;
                 if (it.removed) continue;
                 // A viewport, thumbnail tier or graphics device may have changed during a job.
-                if (!it.failed && ((it.wantPreview && it.preview == null && !it.busyPreview) ||
+                if (!it.failed && ((it.wantPreview && (it.preview == null || it.shrink) && !it.busyPreview) ||
                     (it.wantFull && it.full == null && !it.busyFull))) planDirty = true;
                 if (x.error == null || !it.placed) continue;
                 if (failed == null) failed = new List<string>(); failed.Add(it.path);
@@ -791,12 +841,13 @@ namespace ImageCanvas
 
             Item focus = Focus(); double zoom = focus == null ? 0 : focus.w / focus.dispW * cur.s;
             // At native scale align the origin only. Rounding the far edge independently loses odd pixels.
+            // Halves always round up: rounding them to even would open a gap between neighbours of odd size.
             foreach (Item it in items)
             {
                 Rc a = Screen(it);
                 if (!viewMoving && Math.Abs(a.x1 - a.x0 - it.dispW) < .001 && Math.Abs(a.y1 - a.y0 - it.dispH) < .001)
                 {
-                    a.x0 = Math.Round(a.x0); a.y0 = Math.Round(a.y0);
+                    a.x0 = Pixel(a.x0); a.y0 = Pixel(a.y0);
                     a.x1 = a.x0 + it.dispW; a.y1 = a.y0 + it.dispH;
                 }
                 if (a.x1 <= 0 || a.y1 <= 0 || a.x0 >= r.Width || a.y0 >= r.Height) continue;
@@ -836,6 +887,9 @@ namespace ImageCanvas
                 else ui.DrawToast(r, toast, (float)Math.Min(1, (toastEnd - clock) / .3));
             }
         }
+
+        // The small tolerance gives neighbours the same result when their positions differ only by rounding errors.
+        static double Pixel(double v) { return Math.Floor(v + .5 + 1e-6); }
 
         static bool UseFull(Item it, Rc a)
         {

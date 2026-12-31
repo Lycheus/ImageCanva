@@ -83,6 +83,9 @@ namespace ImageCanvas
             CheckBusyLoader();
             CheckPreviewRace();
             CheckBudget();
+            CheckNeighbours();
+            CheckGrowingCanvas();
+            CheckLargePhoto();
             CheckBenchmarks();
         }
 
@@ -180,6 +183,71 @@ namespace ImageCanvas
             Check(existing.preview != null && existing.cap == 960, "Hover changed the committed thumbnail tier");
             a.CancelAhead(); a.PlanLoading();
             while (a.loader.Pick(out job)) Check(!job.item.removed, "Cancelled work still queued");
+        }
+
+        // Joined images of odd size must touch exactly at 100 %, wherever the window happens to put them.
+        static void CheckNeighbours()
+        {
+            foreach (int width in new int[] { 1898, 1899, 1900, 1901 })
+            {
+                Item left = Square(301), right = Square(300); left.dispH = left.srcH = 300;
+                foreach (Item it in new Item[] { left, right }) { it.preview = Texture(300); it.previewIsFull = true; it.previewFade = 1; }
+                App a = Canvas(left, right); a.r.Width = width; a.Refit(true); a.Draw(1.0 / 60);
+                Vtx[] v = (Vtx[])typeof(Renderer).GetField("verts", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(a.r);
+                Check(v[7].x - v[6].x == 301 && v[13].x - v[12].x == 300, "Native width changed next to another image");
+                Check(v[7].x == v[12].x, "Gap or overlap between joined images in a window " + width + " wide");
+            }
+        }
+
+        // Adding images one at a time must never take away a picture that is already on the canvas.
+        static void CheckGrowingCanvas()
+        {
+            Item[] start = new Item[30];
+            for (int i = 0; i < start.Length; i++) { start[i] = Square(2000); start[i].preview = Texture(960); }
+            App a = Canvas(start); a.PlanLoading();
+            int replaced = 0;
+            for (int added = 0; added < 130; added++)
+            {
+                a.items.Add(Square(2000)); a.Layout(); a.Refit(true);
+                for (int round = 0; round < 4; round++)
+                {
+                    a.PlanLoading();
+                    foreach (Item it in start) Check(it.preview != null, "A visible picture disappeared when the canvas grew to " + a.items.Count);
+                    Loader.Job job;
+                    while (a.loader.Pick(out job))
+                    {
+                        if (!job.preview) continue;
+                        if (job.item.preview != null) replaced++;
+                        TexSet small = Texture(job.pw); small.owner = a.loader;
+                        a.loader.Publish(new LoadResult { item = job.item, gen = 1, endsPreview = true, preview = small });
+                    }
+                    a.TakeResults();
+                }
+                long total = 0; foreach (Item it in a.items) { Check(it.preview != null, "A new picture did not load"); total += it.preview.bytes; }
+                Check(total <= TestBudget / 3, "The overview outgrew its share of memory");
+            }
+            Check(replaced > 0 && replaced < 400, "Growing the canvas reloaded far too many previews: " + replaced);
+        }
+
+        static void CheckLargePhoto()
+        {
+            const long Six = 6L << 30;
+            Item phone = new Item { srcW = 16320, srcH = 12240, dispW = 16320, dispH = 12240, orient = 1, jpeg = true };
+            Check(Loader.Reduction(phone, Six) == 1, "A 200 MP JPEG lost its full resolution");
+            phone.jpeg = false;
+            Check(Loader.Reduction(phone, Six) == 1, "A 200 MP PNG lost its full resolution");
+            // The largest image that is accepted unreduced still has to pass the decode limit.
+            foreach (bool jpeg in new bool[] { true, false })
+                for (int side = 13000; side <= 40000; side += 500)
+                {
+                    Item it = Square(side); it.jpeg = jpeg;
+                    App a = Canvas(it); a.loader.SetDevice(null, 64L << 30); a.r.VramBudget = 64L << 30;
+                    it.cap = 960; it.wantPreview = it.wantFull = true;
+                    a.loader.Queue(it, false); a.loader.Queue(it, true); a.loader.Submit();
+                    Loader.Job job; bool full = false;
+                    while (a.loader.Pick(out job)) full |= job.full;
+                    Check(full, "An image of " + side + " x " + side + " could never be decoded");
+                }
         }
 
         static void CheckBenchmarks()

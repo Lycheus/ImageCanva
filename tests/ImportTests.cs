@@ -74,7 +74,28 @@ namespace ImageCanvas
                 Check(items[130] == last, "Natural filename sort failed");
                 Call(app, "Sort", 2);
                 Call(app, "Remove", last);
-                Check(Field<object>(app, "sorting") == null, "A stale sort can reinsert removed images");
+                WaitUntil(delegate { Call(app, "TakeBatches"); return Field<object>(app, "sorting") == null; });
+                Check(items.Count == 130 && !items.Contains(last), "A stale sort reinserted a removed image");
+
+                // Changing the look of the canvas has nothing to do with a running sort.
+                Call(app, "Clear");
+                Call(app, "Prepare", new string[] { a, b }, 0, true);
+                WaitUntil(delegate { Call(app, "TakeBatches"); return !Pending(app); });
+                Call(app, "Sort", 2);
+                Call(app, "Layout");
+                WaitUntil(delegate { Call(app, "TakeBatches"); return Field<object>(app, "sorting") == null; });
+                Check(items[0].path == b, "A layout change cancelled the sort");
+
+                // A sort requested while files are still arriving covers all of them in the end.
+                Call(app, "Clear");
+                object early = Call(app, "Prepare", many, int.MaxValue, true);
+                Call(app, "Prepare", new string[] { b }, int.MaxValue, true);
+                WaitUntil(delegate { return Field<bool>(early, "published"); });
+                Call(app, "TakeBatches");
+                Check(items.Count == 128 && Pending(app), "Expected a running import");
+                Call(app, "Sort", 2);
+                WaitUntil(delegate { Call(app, "TakeBatches"); return !Pending(app) && Field<object>(app, "sorting") == null; });
+                Check(items.Count == 131 && items[0].path == b, "Sorting during an import was lost");
 
                 object queued = Call(app, "Prepare", many, 0, true);
                 WaitUntil(delegate { return Field<bool>(queued, "published"); });

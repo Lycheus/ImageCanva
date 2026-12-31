@@ -39,7 +39,8 @@ namespace ImageCanvas
         // Shared with the loader threads (plain flags; a stale read only delays a decision by one frame)
         public volatile bool wantFull, onScreen, busyPreview, busyFull, failed, removed;
         public bool wantPreview, candidate;
-        public int cap;
+        public bool shrink;                 // the preview is to be replaced by a smaller one; it stays visible until then
+        public int cap; public long capBytes; // size limit for a new preview, and the texture memory that takes
         public double priority;
         public long lastUsed;
         public double UnitsPerPixel { get { return tw / dispW; } }
@@ -511,11 +512,14 @@ namespace ImageCanvas
                     if (r.gen == gen && !it.removed)
                     {
                         if (r.error != null) it.failed = true;
-                        if (r.preview != null && it.preview == null && it.wantPreview &&
+                        if (r.preview != null && (it.preview == null || it.shrink) && it.wantPreview &&
                             Math.Max(r.preview.w, r.preview.h) <= it.cap)
                         {
+                            // A smaller replacement takes over at once; the old texture is released below.
+                            TexSet old = it.preview;
                             it.preview = r.preview; it.alpha = r.alpha; it.previewIsFull = r.previewIsFull;
-                            it.previewFade = 0; r.preview = null;
+                            if (old == null) it.previewFade = 0;
+                            it.shrink = false; r.preview = old;
                         }
                         if (r.full != null && it.full == null && it.wantFull)
                         {
@@ -540,12 +544,14 @@ namespace ImageCanvas
             return true;
         }
 
-        // Allow one third of the budget for the overview. Round down to a padded tile size.
+        // Allow one third of the budget for the overview. Each step holds about twice as many images as the one
+        // before, so a growing collection rarely changes size, and replacing one preview makes room for another.
+        static readonly int[] PreviewSizes = { 960, 672, 480, 320, 224, 160, 96, 64, 32 };
         public static int PreviewCap(int count, long budget)
         {
-            int limit = count > 150 ? 480 : 960;
-            int side = (int)Math.Sqrt(budget / 16.0 / Math.Max(1, count));
-            return Math.Max(32, Math.Min(limit, side & ~31));
+            double side = Math.Min(count > 150 ? 480 : 960, Math.Sqrt(budget / 16.0 / Math.Max(1, count)));
+            foreach (int size in PreviewSizes) if (size <= side) return size;
+            return 32;
         }
         public static void PreviewDimensions(Item it, int cap, out int w, out int h)
         {
@@ -555,15 +561,19 @@ namespace ImageCanvas
             w = Math.Max(1, (int)((long)w * cap / big)); h = Math.Max(1, (int)((long)h * cap / big));
         }
 
-        // Leave room for a preview, shrink scratch and a possible WIC resampling copy even
-        // when a single source is larger than the entire decode allowance.
+        // Memory for decoding one image. Making the preview from the same pixels takes a quarter more for the first
+        // halving, plus a small rest. JPEG previews are decoded separately and need none of that.
+        const long PreviewScratch = 32L << 20;
+        static long DecodeBytes(long pixels, bool withPreview) { return withPreview ? pixels * 5 + PreviewScratch : pixels * 4; }
+
+        // Even a single image has to fit into the decode allowance, together with its preview.
         public static int Reduction(Item it, long budget)
         {
             int k = 1;
             for (;;)
             {
                 int w = Math.Max(1, it.srcW / k), h = Math.Max(1, it.srcH / k);
-                if ((long)w * h <= (MaxInFlight - (8L << 20)) / 8 &&
+                if (DecodeBytes((long)w * h, !it.jpeg) <= MaxInFlight - (8L << 20) &&
                     Tiler.Estimate(w, h) <= budget * 6 / 10) return k;
                 if (k >= 1 << 30) return k;
                 k *= 2;
@@ -591,7 +601,7 @@ namespace ImageCanvas
         {
             if (it.failed || it.removed) return;
             Job job = new Job(); job.item = it;
-            bool p = it.wantPreview && it.preview == null && !it.busyPreview;
+            bool p = it.wantPreview && (it.preview == null || it.shrink) && !it.busyPreview;
             bool f = it.wantFull && it.full == null && !it.previewIsFull && !it.busyFull;
             // JPEG can supply the preview directly. For other formats, share the decode
             // only when both resolutions were actually requested.
@@ -609,7 +619,7 @@ namespace ImageCanvas
                 int k = Reduction(it, budget);
                 job.w = Math.Max(1, it.srcW / k); job.h = Math.Max(1, it.srcH / k);
                 job.gpu += Tiler.Estimate(job.w, job.h);
-                job.cpu += (long)job.w * job.h * (together ? 8 : 4);
+                job.cpu += DecodeBytes((long)job.w * job.h, together);
             }
             next.Add(job);
         }
@@ -634,7 +644,7 @@ namespace ImageCanvas
             {
                 job = pending[cursor]; Item it = job.item;
                 if (it.removed || it.failed ||
-                    (job.preview && (!it.wantPreview || it.busyPreview || it.preview != null)) ||
+                    (job.preview && (!it.wantPreview || it.busyPreview || (it.preview != null && !it.shrink))) ||
                     (job.full && (!it.wantFull || it.busyFull || it.full != null)))
                 { cursor++; continue; }
                 // Keep the focused job at the front while an old viewport drains.
