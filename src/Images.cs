@@ -256,14 +256,20 @@ namespace ImageCanvas
         public static readonly object Turn = new object();
         static readonly AutoResetEvent granted = new AutoResetEvent(false);
         static volatile bool open = true; static long tokens;
-        static double rate = 1e9, refresh = 1 / 60.0, typical = 1 / 60.0;
+        const double MinRate = 0.35e9; // bytes per second
+        static double rate = 1e9, refresh = 1 / 60.0, typical = 1 / 60.0, best = double.MaxValue; static int seen;
 
-        public static void SetRefresh(double seconds) { refresh = typical = seconds; }
+        public static void SetRefresh(double seconds) { refresh = typical = seconds; best = double.MaxValue; seen = 0; }
         public static void Frame(double dt)
         {
-            typical = dt < typical ? Math.Max(refresh, dt) : Math.Min(dt, typical * 1.002); // also fits a slower second monitor
-            rate = dt > typical * 1.5 ? Math.Max(0.35e9, rate * 0.5) : Math.Min(3e9, rate * 1.015);
-            long grant = (long)(rate * typical), now = Interlocked.Read(ref tokens);
+            // The normal frame time is the shortest of the last 32 frames. The reported refresh rate alone is not
+            // enough: the window may be on a slower second monitor.
+            best = Math.Min(best, dt);
+            if (++seen >= 32) { typical = Math.Max(refresh, best); best = double.MaxValue; seen = 0; }
+            else if (dt < typical) typical = Math.Max(refresh, dt);
+            rate = dt > typical * 1.5 ? Math.Max(MinRate, rate * 0.5) : Math.Min(3e9, rate * 1.015);
+            // Never less than a modest steady flow, however slowly frames arrive, or loading would starve.
+            long grant = (long)Math.Min(64e6, Math.Max(rate * typical, MinRate * dt)), now = Interlocked.Read(ref tokens);
             open = false;
             if (now < grant) now = Interlocked.Add(ref tokens, Math.Min(grant, grant - now));
             if (now > 0) granted.Set();
