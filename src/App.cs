@@ -45,7 +45,9 @@ namespace ImageCanvas
         bool dirty = true, animating, inFrame, inModal, running = true, uiVisible = true, fullscreen, idle = true;
         WINDOWPLACEMENT savedPlacement; IntPtr savedStyle;
         long lastTick; double lastDt = 1 / 120.0, clock; readonly double freq = Stopwatch.Frequency;
-        string toast; double toastEnd; long frameNo;
+        const int ToastTimer = 3;
+        const double ToastFade = .3;
+        string toast; long toastEnd, frameNo; bool toastTimerArmed;
         IntPtr curArrow, curMove, curHand;
         Bench bench;
 
@@ -327,7 +329,34 @@ namespace ImageCanvas
             if (files.Count > 2) names += " and " + (files.Count - 2) + " more";
             Toast("Couldn't open " + names);
         }
-        void Toast(string s) { toast = s; toastEnd = clock + 5; dirty = true; }
+        void Toast(string s)
+        {
+            long now = Stopwatch.GetTimestamp();
+            toast = s; toastEnd = now + 5 * Stopwatch.Frequency; dirty = true;
+            ScheduleToast(now);
+        }
+
+        // Sleep during the static part. A queued WM_TIMER can belong to the previous
+        // message, so always check the new deadline before starting the fade.
+        void ScheduleToast(long now)
+        {
+            if (toastTimerArmed) Win.KillTimer(hwnd, (IntPtr)ToastTimer);
+            double delay = (toastEnd - now) / freq - ToastFade;
+            toastTimerArmed = delay > 0 && hwnd != IntPtr.Zero &&
+                Win.SetTimer(hwnd, (IntPtr)ToastTimer, (uint)Math.Ceiling(delay * 1000), IntPtr.Zero) != IntPtr.Zero;
+        }
+
+        float ToastOpacity(long now)
+        {
+            double left = (toastEnd - now) / freq;
+            if (left <= 0)
+            {
+                if (toastTimerArmed) ScheduleToast(now);
+                toast = null; return 0;
+            }
+            if (left <= ToastFade || !toastTimerArmed) animating = true; // fallback if SetTimer failed
+            return (float)Math.Min(1, left / ToastFade);
+        }
 
 
         void Remove(Item it)
@@ -542,7 +571,6 @@ namespace ImageCanvas
                 PlanLoading(); Mark(4);
                 if (benchReport != null && bench == null) SampleLoading();
                 Draw(dt); Mark(5);
-                if (toast != null) animating = true;
                 bool ok = r.End();
                 if (benchReport != null) BenchmarkEnd(ok && r.Presented);
                 if (!ok) Recover();
@@ -883,8 +911,8 @@ namespace ImageCanvas
             if (uiVisible) ui.DrawBar(r, hoverCmd, horizontal, match, gap, zoom <= 0 ? 0 : Math.Max(1, (int)Math.Round(zoom * 100)));
             if (toast != null)
             {
-                if (clock > toastEnd) { toast = null; dirty = true; }
-                else ui.DrawToast(r, toast, (float)Math.Min(1, (toastEnd - clock) / .3));
+                float alpha = ToastOpacity(Stopwatch.GetTimestamp());
+                if (alpha > 0) ui.DrawToast(r, toast, alpha);
             }
         }
 
@@ -910,8 +938,7 @@ namespace ImageCanvas
         {
             bool turned = it.orient >= 5; double w = a.x1 - a.x0, h = a.y1 - a.y0;
             float texel = (float)(w / (turned ? t.h : t.w)); if (!native) texel = Math.Min(texel, 1.5f);
-            // The wide filters only make a difference when enlarging. Previews that are still waiting for detail stay simple.
-            Ps shader = !native || texel <= 1 ? Ps.Image : r.Filter == Upscale.Bicubic ? Ps.Cubic : r.Filter == Upscale.Lanczos ? Ps.Lanczos : Ps.Image;
+            Ps shader = r.ImageShader(native, texel);
             Color4 c = Color4.White(alpha); float chk = it.alpha ? 1 : 0;
             for (int i = 0; i < t.tiles.Length; i++)
             {
@@ -1019,32 +1046,58 @@ namespace ImageCanvas
             {
                 string s = (string)entries[i];
                 if (s == "-") Win.AppendMenuW(m, 0x800, IntPtr.Zero, null);
-                else // a negative number means disabled, a leading * means ticked
-                    Win.AppendMenuW(m, (int)entries[i + 1] < 0 ? 1u : s[0] == '*' ? 8u : 0u, (IntPtr)Math.Abs((int)entries[i + 1]), s.TrimStart('*'));
+                else // zero is a heading, negative commands are disabled, a leading * marks the selection
+                    Win.AppendMenuW(m, (int)entries[i + 1] <= 0 ? 1u : s[0] == '*' ? 8u : 0u, (IntPtr)Math.Abs((int)entries[i + 1]), s.TrimStart('*'));
             }
             POINT p; p.x = x; p.y = y; Win.ClientToScreen(hwnd, ref p);
             Modal(true);
             try { return Win.TrackPopupMenuEx(m, 0x100 | 0x2, p.x, p.y, hwnd, IntPtr.Zero); }
             finally { Modal(false); Win.DestroyMenu(m); dirty = true; }
         }
-        static readonly string[] FilterNames = { "Automatic", "Nearest", "Bilinear", "Trilinear", "Bicubic", "Lanczos" };
-        static readonly string[] FilterNotes = { "smooth, crisp pixels from 400%", "crisp pixels", "soft", "like bilinear, softer when zoomed out", "sharper", "sharpest" };
+        static readonly string[] FilterNames = { "Automatic", "Nearest", "Bilinear", "Mitchell–Netravali", "Bicubic", "Lanczos", "Lanczos Anti-Ringing" };
+        static readonly string[] FilterNotes = { "smooth to crisp pixels", "exact pixels", "soft", "balanced", "sharp Catmull–Rom", "fine detail", "fewer halos" };
+        static readonly string[] ReductionNames = { "Automatic", "Trilinear", "Area averaging" };
+        static readonly string[] ReductionNotes = { "crisp detail", "soft and fast", "weighted coverage" };
+
+        static void AddFilters(List<object> menu, string heading, string[] names, string[] notes, int selected, int first)
+        {
+            menu.Add(heading); menu.Add(0);
+            for (int i = 0; i < names.Length; i++)
+            {
+                menu.Add((selected == i ? "*" : "") + names[i] + "\t" + notes[i]);
+                menu.Add(first + i);
+            }
+        }
         void FilterMenu()
         {
-            object[] entries = new object[FilterNames.Length * 2];
-            for (int i = 0; i < FilterNames.Length; i++)
-            {
-                entries[i * 2] = ((int)r.Filter == i ? "*" : "") + FilterNames[i] + "\t" + FilterNotes[i]; entries[i * 2 + 1] = i + 1;
-            }
-            int c = Menu(mx, my, entries);
-            if (c > 0) r.Filter = (Upscale)(c - 1);
+            List<object> menu = new List<object>();
+            int firstReduction = 1 + FilterNames.Length;
+            AddFilters(menu, "Enlargement\tU / Shift+U", FilterNames, FilterNotes, (int)r.Filter, 1);
+            menu.Add("-"); menu.Add(0);
+            AddFilters(menu, "Reduction\tD / Shift+D", ReductionNames, ReductionNotes, (int)r.ReductionFilter, firstReduction);
+            int c = Menu(mx, my, menu.ToArray());
+            if (c >= firstReduction) SelectReduction(c - firstReduction);
+            else if (c > 0) SelectFilter(c - 1);
         }
-        // Steps through the filters without moving the view, which makes them easy to compare.
+        void SelectFilter(int index)
+        {
+            r.Filter = (Upscale)index;
+            Toast("Enlargement  ·  " + FilterNames[index] + "  (above 100%)");
+        }
+        void SelectReduction(int index)
+        {
+            r.ReductionFilter = (Downscale)index;
+            Toast("Reduction  ·  " + ReductionNames[index] + "  (below 100%)");
+        }
         void NextFilter(int step)
         {
-            int n = FilterNames.Length; r.Filter = (Upscale)(((int)r.Filter + step + n) % n);
-            Item f = Focus(); bool enlarged = f != null && f.w / f.dispW * cur.s > 1 + 1e-6;
-            Toast("Upscaling: " + FilterNames[(int)r.Filter] + (enlarged ? "" : " (visible above 100%)"));
+            int n = FilterNames.Length;
+            SelectFilter(((int)r.Filter + step + n) % n);
+        }
+        void NextReduction(int step)
+        {
+            int n = ReductionNames.Length;
+            SelectReduction(((int)r.ReductionFilter + step + n) % n);
         }
         void SortMenu()
         {
@@ -1062,19 +1115,19 @@ namespace ImageCanvas
             if (it == null)
             {
                 int on = items.Count > 1 ? 1 : -1, any = items.Count > 0 ? 1 : -1;
-                int c = Menu(x, y, "Open images…\tCtrl+O", 10, "Paste files\tCtrl+V", 11, "-", 0, "Sort by name", 1 * on, "Sort by date modified", 2 * on, "Reverse order", 3 * on, "-", 0, "Fit all\tF", 12 * any, "Remove all images", ImportsPending ? 13 : 13 * any);
-                if (c == 10) OpenDialog(); else if (c == 11) Paste(); else if (c == 12) FitAll(); else if (c == 13) Clear(); else Sort(c);
+                int c = Menu(x, y, "Open images…\tCtrl+O", 10, "Paste files\tCtrl+V", 11, "-", 0, "Sort by name", 1 * on, "Sort by date modified", 2 * on, "Reverse order", 3 * on, "-", 0, "Scaling…", 14, "Fit all\tF", 12 * any, "Remove all images", ImportsPending ? 13 : 13 * any);
+                if (c == 10) OpenDialog(); else if (c == 11) Paste(); else if (c == 12) FitAll(); else if (c == 13) Clear(); else if (c == 14) FilterMenu(); else Sort(c);
                 return;
             }
             int i = items.IndexOf(it), prev = i > 0 ? 1 : -1, next = i < items.Count - 1 ? 1 : -1;
-            int k = Menu(x, y, "Fit this image\tDouble-click", 1, "Actual size\t1", 2, "-", 0, horizontal ? "Move left" : "Move up", 3 * prev, horizontal ? "Move right" : "Move down", 4 * next,
+            int k = Menu(x, y, "Fit this image\tDouble-click", 1, "Actual size\t1", 2, "Scaling…", 10, "-", 0, horizontal ? "Move left" : "Move up", 3 * prev, horizontal ? "Move right" : "Move down", 4 * next,
                 "Move to start", 5 * prev, "Move to end", 6 * next, "-", 0, "Show in Explorer", 7, "Remove from canvas\tDel", 8, "Remove all images", 9);
             switch (k)
             {
                 case 1: FitOne(it); break; case 2: hover = it; mx = x; my = y; ActualSize(); break;
                 case 3: MoveTo(it, i - 1); break; case 4: MoveTo(it, i + 1); break; case 5: MoveTo(it, 0); break; case 6: MoveTo(it, items.Count); break;
                 case 7: try { Process.Start("explorer.exe", "/select,\"" + it.path + "\""); } catch (Exception) { } break;
-                case 8: Remove(it); break; case 9: Clear(); break;
+                case 8: Remove(it); break; case 9: Clear(); break; case 10: FilterMenu(); break;
             }
         }
 
@@ -1133,6 +1186,7 @@ namespace ImageCanvas
             else if (k == 'F' || k == '0' || k == 0x24) FitAll();
             else if (k == '1') ActualSize();
             else if (k == 'U') NextFilter(Win.Key(0x10) ? -1 : 1);
+            else if (k == 'D') NextReduction(Win.Key(0x10) ? -1 : 1);
             else if (k == 0xBB || k == 0x6B) ZoomAt(r.Width / 2.0, r.Height / 2.0, tgt.s * 1.3, ZoomTau);
             else if (k == 0xBD || k == 0x6D) ZoomAt(r.Width / 2.0, r.Height / 2.0, tgt.s / 1.3, ZoomTau);
             else if (k == 0x25 || k == 0x26) Step(-1);
@@ -1191,6 +1245,11 @@ namespace ImageCanvas
                 case Win.WM_ENTERSIZEMOVE: Modal(true); return IntPtr.Zero;
                 case Win.WM_EXITSIZEMOVE: Modal(false); return IntPtr.Zero;
                 case Win.WM_TIMER:
+                    if ((long)w == ToastTimer && toastTimerArmed)
+                    {
+                        ScheduleToast(Stopwatch.GetTimestamp());
+                        if (!toastTimerArmed) dirty = true;
+                    }
                     if ((long)w == 2)
                     {
                         Win.KillTimer(hwnd, (IntPtr)2);

@@ -16,10 +16,12 @@ namespace ImageCanvas
                 App.CheckWorkspace();
                 GraphicsTests.Run();
                 ImportTests.Run();
+                ToastTests.Run();
                 if (Array.IndexOf(args, "--device") >= 0)
                 {
                     GraphicsTests.RunDevice();
                     App.CheckDevice();
+                    App.CheckScalingPixels();
                 }
                 Console.WriteLine("Image Canvas checks passed.");
                 return 0;
@@ -251,36 +253,49 @@ namespace ImageCanvas
                 }
         }
 
-        // Which shader draws the image, for every filter and on both sides of 100 %.
+        // The two menus and shortcuts must change only their own side of 100%.
         static void CheckFilters()
         {
             Renderer.CompileShaders();
-            foreach (Upscale filter in Enum.GetValues(typeof(Upscale)))
+            App a = Canvas(Square(500));
+            Ps[] up = { Ps.Image, Ps.Nearest, Ps.Image, Ps.Mitchell, Ps.Cubic, Ps.Lanczos, Ps.LanczosLimited };
+            Ps[] down = { Ps.Image, Ps.Trilinear, Ps.Area };
+            Check(FilterNames.Length == up.Length && FilterNotes.Length == up.Length &&
+                Enum.GetValues(typeof(Upscale)).Length == up.Length, "Missing enlargement option");
+            Check(ReductionNames.Length == down.Length && ReductionNotes.Length == down.Length &&
+                Enum.GetValues(typeof(Downscale)).Length == down.Length, "Missing reduction option");
+            for (int i = 0; i < up.Length; i++)
             {
-                Ps wide = filter == Upscale.Bicubic ? Ps.Cubic : filter == Upscale.Lanczos ? Ps.Lanczos : Ps.Image;
-                Check(ImageShader(filter, 3, true) == wide, filter + " is not used when enlarging");
-                Check(ImageShader(filter, .5, true) == Ps.Image, filter + " must not touch images shown smaller than 100 %");
-                Check(ImageShader(filter, 3, false) == Ps.Image, "A preview waiting for detail needs no wide filter");
+                a.SelectFilter(i);
+                Check((int)a.r.Filter == i && a.toast.Contains(FilterNames[i]), "Enlargement selection " + i);
+                for (int j = 0; j < down.Length; j++)
+                {
+                    a.SelectReduction(j);
+                    Check((int)a.r.ReductionFilter == j && a.toast.Contains(ReductionNames[j]), "Reduction selection " + j);
+                    Check(a.r.ImageShader(true, 3) == up[i], "Enlargement changed with reduction setting");
+                    Check(a.r.ImageShader(true, 1) == Ps.Image, "Filtered native image");
+                    Check(a.r.ImageShader(false, 3) == Ps.Image, "Wide filter on a temporary preview");
+                    Check(a.r.ImageShader(true, .5f) == down[j] && a.r.ImageShader(false, .5f) == down[j],
+                        "Inconsistent reduction on preview and full textures");
+                }
             }
-            App a = Canvas(Square(500)); a.hwnd = IntPtr.Zero;
-            for (int i = 0; i < FilterNames.Length; i++) a.NextFilter(1);
-            Check(a.r.Filter == Upscale.Auto, "Stepping through all filters must return to the first");
-            a.NextFilter(-1); Check(a.r.Filter == Upscale.Lanczos && a.toast.Contains("Lanczos"), "Stepping backwards");
-            Check(FilterNames.Length == Enum.GetValues(typeof(Upscale)).Length && FilterNotes.Length == FilterNames.Length, "A filter has no name");
-        }
-        static Ps ImageShader(Upscale filter, double zoom, bool native)
-        {
-            Item it = Square(500); it.preview = Texture(native ? 500 : 250); it.previewIsFull = native; it.previewFade = 1;
-            App a = Canvas(it); a.r.Filter = filter;
-            a.cur.s = a.tgt.s = zoom; a.cur.x = a.tgt.x = a.cur.y = a.tgt.y = 700; a.viewMoving = false;
-            a.Draw(1.0 / 60);
-            const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-            object second = ((Array)typeof(Renderer).GetField("cmds", Hidden).GetValue(a.r)).GetValue(1); // the first one is the background
-            return (Ps)second.GetType().GetField("ps", Hidden).GetValue(second);
+            a.NextFilter(1);
+            Check(a.r.Filter == Upscale.Auto && a.r.ReductionFilter == Downscale.Area, "U wraparound");
+            a.NextReduction(1);
+            Check(a.r.Filter == Upscale.Auto && a.r.ReductionFilter == Downscale.Auto, "D wraparound");
+            a.NextFilter(-1);
+            Check(a.r.Filter == Upscale.LanczosLimited && a.r.ReductionFilter == Downscale.Auto, "Shift+U wraparound");
+            a.NextReduction(-1);
+            Check(a.r.Filter == Upscale.LanczosLimited && a.r.ReductionFilter == Downscale.Area, "Shift+D wraparound");
         }
 
         static void CheckBenchmarks()
         {
+            Upscale up; Downscale down;
+            Check(ReadFilter("lanczoslimited", out up) && up == Upscale.LanczosLimited &&
+                ReadFilter("Area", out down) && down == Downscale.Area, "Filter arguments");
+            Check(!ReadFilter("Trilinear", out up) && !ReadFilter("Nearest", out down) &&
+                !ReadFilter("1", out up) && !ReadFilter("Auto,Area", out down), "Invalid filter arguments");
             Item ok = Square(500), failed = Square(100);
             ok.preview = Texture(500); ok.previewIsFull = true; failed.failed = true;
             App a = Canvas(ok, failed);

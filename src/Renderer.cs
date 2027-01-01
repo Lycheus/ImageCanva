@@ -5,10 +5,10 @@ using System.Text;
 
 namespace ImageCanvas
 {
-    enum Ps { Image = 0, Ui = 1, Solid = 2, Grid = 3, Cubic = 4, Lanczos = 5 }
+    enum Ps { Image, Ui, Solid, Grid, Cubic, Lanczos, Nearest, Mitchell, LanczosLimited, Trilinear, Area }
 
-    // How images are enlarged beyond 100 %. The first four share one shader and are told apart there by their number.
-    enum Upscale { Auto = 0, Nearest = 1, Bilinear = 2, Trilinear = 3, Bicubic = 4, Lanczos = 5 }
+    enum Upscale { Auto = 0, Nearest = 1, Bilinear = 2, Mitchell = 3, Bicubic = 4, Lanczos = 5, LanczosLimited = 6 }
+    enum Downscale { Auto = 0, Trilinear = 1, Area = 2 }
 
     [StructLayout(LayoutKind.Sequential)]
     struct Vtx { public float x, y, u, v, r, g, b, a, e0, e1, e2, e3; }
@@ -27,7 +27,7 @@ namespace ImageCanvas
         public static Color4 White(float alpha) { return new Color4(0xFFFFFF, alpha); }
     }
 
-    sealed unsafe class Renderer
+    sealed unsafe partial class Renderer
     {
         struct Cmd { public Ps ps; public IntPtr srv; public int first, count; }
 
@@ -72,9 +72,7 @@ float4 finish(P i, float4 c) {
 // e.xy = texture size, e.z = screen pixels per texel, e.w = 1 when the image has transparency
 float4 psImage(P i) : SV_Target {
   float k = i.e.z; float4 c;
-  if (k < 1 && vp.w == 3) {
-    c = t.SampleLevel(s, i.uv, -log2(k)); // plain trilinear: a blend of the two nearest mip levels
-  } else if (k < 1) {
+  if (k < 1) {
     // Four taps spread over the pixel, one mip sharper than usual: crisp and shimmer-free when zoomed out.
     float w = saturate((1 - k) * 2), lod = max(0, -log2(k) - 1);
     float2 dx = ddx(i.uv) * w, dy = ddy(i.uv) * w;
@@ -83,15 +81,47 @@ float4 psImage(P i) : SV_Target {
   } else {
     // sharp = 1 is bilinear, sharp = k gives clean, anti-aliased pixel blocks.
     // Automatic is bilinear up to about 200% and turns into pixel blocks by 400%.
-    float sharp = vp.w == 0 ? lerp(1, k, smoothstep(2, 4, k)) : vp.w == 1 ? k : 1;
+    float sharp = vp.w == 0 ? lerp(1, k, smoothstep(2, 4, k)) : 1;
     float2 f = i.uv * i.e.xy - .5, b = floor(f);
     c = t.SampleLevel(s, (b + saturate((f - b - .5) * sharp + .5) + .5) / i.e.xy, 0);
   }
   return finish(i, c);
 }
 
+float4 psTrilinear(P i) : SV_Target {
+  return finish(i, t.SampleLevel(s, i.uv, -log2(i.e.z)));
+}
+
+// Use the finest mip where one output pixel spans at most two texels per axis.
+// At extreme reductions cap the footprint at the last mip's one-texel gutter on each side.
+float4 psArea(P i) : SV_Target {
+  uint w, h, levels;
+  t.GetDimensions(0, w, h, levels);
+  int level = min((int)levels - 1, max(0, (int)ceil(-log2(i.e.z)) - 1));
+  int2 size = max(int2(w, h) >> level, 1);
+  float span = min(2, 1 / (i.e.z * (1 << level)));
+  float2 start = i.uv * size - span * .5;
+  int2 base = int2(floor(start));
+  // Split the footprint at texel boundaries. At most three cells overlap on each axis.
+  float2 a = min(span, 1 - frac(start)), c = max(0, span - a - 1), b = span - a - c;
+  float3 x = float3(a.x, b.x, c.x), y = float3(a.y, b.y, c.y);
+  float4 total = 0;
+  [unroll] for (int v = 0; v < 3; v++) {
+    float4 row = 0;
+    [unroll] for (int u = 0; u < 3; u++) {
+      int2 cell = clamp(base + int2(u, v), 0, size - 1);
+      row += x[u] * t.Load(int3(cell, level));
+    }
+    total += y[v] * row;
+  }
+  return finish(i, total / (span * span));
+}
+
 // Reads one texel exactly. Every tile carries enough of its neighbours for the widest filter below.
 float4 texel(float2 p, float2 size) { return t.Load(int3(clamp(p, 0, size - 1), 0)); }
+float4 psNearest(P i) : SV_Target {
+  return finish(i, texel(floor(i.uv * i.e.xy), i.e.xy));
+}
 // Sharp filters overshoot at hard edges; colours have to stay valid, also relative to the transparency.
 float4 valid(float4 c) { c = saturate(c); c.rgb = min(c.rgb, c.a); return c; }
 
@@ -100,9 +130,16 @@ float4 cubicWeights(float x) {
   float x2 = x * x, x3 = x2 * x;
   return float4(-x3 + 2 * x2 - x, 3 * x3 - 5 * x2 + 2, -3 * x3 + 4 * x2 + x, x3 - x2) * .5;
 }
-float4 psCubic(P i) : SV_Target {
-  float2 f = i.uv * i.e.xy - .5, b = floor(f);
-  float4 x = cubicWeights(f.x - b.x), y = cubicWeights(f.y - b.y), c = 0;
+// Mitchell-Netravali with B = C = 1/3. The four samples are within two texels.
+float mitchell(float x) {
+  if (x < 1) return ((21*x - 36)*x*x + 16)/18;
+  return (((-7*x + 36)*x - 60)*x + 32)/18;
+}
+float4 mitchellWeights(float x) {
+  return float4(mitchell(x+1), mitchell(x), mitchell(1-x), mitchell(2-x));
+}
+float4 filter4(P i, float2 b, float4 x, float4 y) {
+  float4 c = 0;
   [unroll] for (int v = 0; v < 4; v++) {
     float4 row = 0;
     [unroll] for (int h = 0; h < 4; h++) row += x[h] * texel(b + float2(h - 1, v - 1), i.e.xy);
@@ -110,26 +147,44 @@ float4 psCubic(P i) : SV_Target {
   }
   return finish(i, valid(c));
 }
+float4 psCubic(P i) : SV_Target {
+  float2 f = i.uv * i.e.xy - .5, b = floor(f);
+  return filter4(i, b, cubicWeights(f.x - b.x), cubicWeights(f.y - b.y));
+}
+float4 psMitchell(P i) : SV_Target {
+  float2 f = i.uv * i.e.xy - .5, b = floor(f);
+  return filter4(i, b, mitchellWeights(f.x - b.x), mitchellWeights(f.y - b.y));
+}
 
 // Lanczos with three lobes, 6 x 6 texels
 float3 lanczos(float3 x) {
   x = max(abs(x), 1e-4) * 3.14159265;
   return 3 * sin(x) * sin(x / 3) / (x * x);
 }
-float4 psLanczos(P i) : SV_Target {
+float4 filterLanczos(P i, bool limited) {
   float2 f = i.uv * i.e.xy - .5, b = floor(f), d = f - b;
-  float x[6], y[6]; float2 sum = 0; float4 c = 0;
+  float x[6], y[6]; float2 sum = 0; float4 c = 0, low = 1, high = 0;
   float3 xl = lanczos(d.x + float3(2, 1, 0)), xr = lanczos(d.x - float3(1, 2, 3));
   float3 yl = lanczos(d.y + float3(2, 1, 0)), yr = lanczos(d.y - float3(1, 2, 3));
   [unroll] for (int n = 0; n < 3; n++) { x[n] = xl[n]; x[n + 3] = xr[n]; y[n] = yl[n]; y[n + 3] = yr[n]; }
   sum = float2(dot(xl + xr, 1), dot(yl + yr, 1));
   [unroll] for (int v = 0; v < 6; v++) {
     float4 row = 0;
-    [unroll] for (int h = 0; h < 6; h++) row += x[h] * texel(b + float2(h - 2, v - 2), i.e.xy);
+    [unroll] for (int h = 0; h < 6; h++) {
+      float4 p = texel(b + float2(h - 2, v - 2), i.e.xy);
+      // Reuse the central 2x2 texels to bound ringing without any extra loads.
+      if (limited && v >= 2 && v <= 3 && h >= 2 && h <= 3) {
+        low = min(low, p); high = max(high, p);
+      }
+      row += x[h] * p;
+    }
     c += y[v] * row;
   }
-  return finish(i, valid(c / (sum.x * sum.y)));
+  c /= sum.x * sum.y;
+  return finish(i, valid(limited ? clamp(c, low, high) : c));
 }
+float4 psLanczos(P i) : SV_Target { return filterLanczos(i, false); }
+float4 psLanczosLimited(P i) : SV_Target { return filterLanczos(i, true); }
 float4 psUi(P i) : SV_Target { return t.SampleLevel(s, i.uv, 0) * i.c; }
 float4 psSolid(P i) : SV_Target { return i.c; }
 float dots(float2 p, float st, float r) { float2 q = abs(frac(p / st + .5) - .5) * st; return saturate(r + .5 - length(q)); }
@@ -194,7 +249,9 @@ float4 psGrid(P i) : SV_Target {
             return hr;
         }
 
-        static readonly string[] Entries = { "psImage", "psUi", "psSolid", "psGrid", "psCubic", "psLanczos", "vsMain" }; // in the order of Ps
+        // Pixel entries in the order of Ps, then the shared vertex shader.
+        static readonly string[] Entries = { "psImage", "psUi", "psSolid", "psGrid", "psCubic", "psLanczos",
+            "psNearest", "psMitchell", "psLanczosLimited", "psTrilinear", "psArea", "vsMain" };
         static readonly IntPtr[] blobs = new IntPtr[Entries.Length];
 
         // Needs no device, so it runs on worker threads while the device is still being created. Safe to call twice.
@@ -295,6 +352,30 @@ float4 psGrid(P i) : SV_Target {
         public void Begin() { nv = 0; nc = 0; }
 
         public Upscale Filter;
+        public Downscale ReductionFilter;
+
+        // Choose once per image. The common path and temporary enlarged previews
+        // don't pay for any of the wider kernels.
+        public Ps ImageShader(bool native, float texel)
+        {
+            if (texel < 1)
+            {
+                if (ReductionFilter == Downscale.Trilinear) return Ps.Trilinear;
+                if (ReductionFilter == Downscale.Area) return Ps.Area;
+            }
+            else if (native && texel > 1)
+            {
+                switch (Filter)
+                {
+                    case Upscale.Nearest: return Ps.Nearest;
+                    case Upscale.Mitchell: return Ps.Mitchell;
+                    case Upscale.Bicubic: return Ps.Cubic;
+                    case Upscale.Lanczos: return Ps.Lanczos;
+                    case Upscale.LanczosLimited: return Ps.LanczosLimited;
+                }
+            }
+            return Ps.Image;
+        }
 
         public void SetView(float originX, float originY, float step, float fade, float ui)
         {
@@ -339,12 +420,8 @@ float4 psGrid(P i) : SV_Target {
             if (!frameReady) { Win.WaitForSingleObjectEx(waitable, 100, false); frameReady = true; }
         }
 
-        // Returns false when the graphics device was lost and must be recreated.
-        public Action BeforePresent;
-        public bool Presented { get; private set; }
-        public bool End()
+        bool Submit()
         {
-            Presented = false;
             byte* map = stackalloc byte[16];
             if (nv > vbCap)
             {
@@ -380,6 +457,16 @@ float4 psGrid(P i) : SV_Target {
                 Com.Call(ctx, 13, (void*)cmds[i].count, (void*)cmds[i].first);
             }
             t = null; Com.Call(ctx, 8, null, (void*)1, &t); // do not keep evicted textures alive
+            return true;
+        }
+
+        // Returns false when the graphics device was lost and must be recreated.
+        public Action BeforePresent;
+        public bool Presented { get; private set; }
+        public bool End()
+        {
+            Presented = false;
+            if (!Submit()) return false;
             if (BeforePresent != null) BeforePresent();
             int hr = (int)Com.Call(swap, 8, (void*)1, null);
             frameReady = false;
