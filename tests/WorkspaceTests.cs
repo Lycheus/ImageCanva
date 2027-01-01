@@ -256,9 +256,9 @@ namespace ImageCanvas
         // The two menus and shortcuts must change only their own side of 100%.
         static void CheckFilters()
         {
-            Renderer.CompileShaders();
+            Renderer.CompileShaders(); Renderer.CompileFilters();
             App a = Canvas(Square(500));
-            Ps[] up = { Ps.Image, Ps.Nearest, Ps.Image, Ps.Mitchell, Ps.Cubic, Ps.Lanczos, Ps.LanczosLimited };
+            Ps[] up = { Ps.Image, Ps.Image, Ps.Image, Ps.Mitchell, Ps.Cubic, Ps.Lanczos, Ps.LanczosLimited };
             Ps[] down = { Ps.Image, Ps.Trilinear, Ps.Area };
             Check(FilterNames.Length == up.Length && FilterNotes.Length == up.Length &&
                 Enum.GetValues(typeof(Upscale)).Length == up.Length, "Missing enlargement option");

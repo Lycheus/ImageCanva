@@ -5,7 +5,7 @@ using System.Text;
 
 namespace ImageCanvas
 {
-    enum Ps { Image, Ui, Solid, Grid, Cubic, Lanczos, Nearest, Mitchell, LanczosLimited, Trilinear, Area }
+    enum Ps { Image, Ui, Solid, Grid, Cubic, Lanczos, Mitchell, LanczosLimited, Trilinear, Area }
 
     enum Upscale { Auto = 0, Nearest = 1, Bilinear = 2, Mitchell = 3, Bicubic = 4, Lanczos = 5, LanczosLimited = 6 }
     enum Downscale { Auto = 0, Trilinear = 1, Area = 2 }
@@ -81,7 +81,7 @@ float4 psImage(P i) : SV_Target {
   } else {
     // sharp = 1 is bilinear, sharp = k gives clean, anti-aliased pixel blocks.
     // Automatic is bilinear up to about 200% and turns into pixel blocks by 400%.
-    float sharp = vp.w == 0 ? lerp(1, k, smoothstep(2, 4, k)) : 1;
+    float sharp = vp.w == 0 ? lerp(1, k, smoothstep(2, 4, k)) : vp.w == 1 ? k : 1;
     float2 f = i.uv * i.e.xy - .5, b = floor(f);
     c = t.SampleLevel(s, (b + saturate((f - b - .5) * sharp + .5) + .5) / i.e.xy, 0);
   }
@@ -92,36 +92,47 @@ float4 psTrilinear(P i) : SV_Target {
   return finish(i, t.SampleLevel(s, i.uv, -log2(i.e.z)));
 }
 
-// Use the finest mip where one output pixel spans at most two texels per axis.
-// At extreme reductions cap the footprint at the last mip's one-texel gutter on each side.
-float4 psArea(P i) : SV_Target {
-  uint w, h, levels;
-  t.GetDimensions(0, w, h, levels);
-  int level = min((int)levels - 1, max(0, (int)ceil(-log2(i.e.z)) - 1));
-  int2 size = max(int2(w, h) >> level, 1);
-  float span = min(2, 1 / (i.e.z * (1 << level)));
-  float2 start = i.uv * size - span * .5;
+// Exact average over a footprint of at most two texels per axis, which overlaps at most three cells.
+float4 coverExact(float2 uv, int2 size, float span) {
+  float2 start = uv * size - span * .5;
   int2 base = int2(floor(start));
-  // Split the footprint at texel boundaries. At most three cells overlap on each axis.
   float2 a = min(span, 1 - frac(start)), c = max(0, span - a - 1), b = span - a - c;
   float3 x = float3(a.x, b.x, c.x), y = float3(a.y, b.y, c.y);
   float4 total = 0;
   [unroll] for (int v = 0; v < 3; v++) {
     float4 row = 0;
-    [unroll] for (int u = 0; u < 3; u++) {
-      int2 cell = clamp(base + int2(u, v), 0, size - 1);
-      row += x[u] * t.Load(int3(cell, level));
-    }
+    [unroll] for (int u = 0; u < 3; u++) row += x[u] * t.Load(int3(clamp(base + int2(u, v), 0, size - 1), 0));
     total += y[v] * row;
   }
-  return finish(i, total / (span * span));
+  return total / (span * span);
+}
+// The same for one to four texels of a mip level. The five cells are read as two linear pairs and a single.
+float4 cover(float2 uv, int2 full, int level, float span) {
+  float2 size = max(full >> level, 1), start = uv * size - span * .5, b = floor(start), f = start - b, e = f + span;
+  float2 w0 = 1 - f, w1 = saturate(e - 1), w2 = saturate(e - 2), w3 = saturate(e - 3), w4 = saturate(e - 4);
+  float2 weight[3] = { w0 + w1, w2 + w3, w4 };
+  float2 at[3] = { b + .5 + w1 / (w0 + w1), b + 2.5 + w3 / max(w2 + w3, 1e-5), b + 4.5 };
+  float4 total = 0;
+  [unroll] for (int v = 0; v < 3; v++)
+    [unroll] for (int u = 0; u < 3; u++)
+      total += weight[u].x * weight[v].y * t.SampleLevel(s, float2(at[u].x, at[v].y) / size, level);
+  return total / (span * span);
+}
+// Exact down to 50 %. Below that two neighbouring mip levels are blended, so sharpness changes evenly while zooming.
+// At extreme reductions the footprint stops at the one-texel gutter of the last mip.
+float4 psArea(P i) : SV_Target {
+  uint w, h, levels;
+  t.GetDimensions(0, w, h, levels);
+  int2 size = int2(w, h);
+  float ratio = 1 / i.e.z; // source pixels per screen pixel
+  if (ratio <= 2) return finish(i, coverExact(i.uv, size, ratio));
+  int fine = clamp((int)ceil(log2(ratio)) - 2, 0, (int)levels - 2);
+  float span = min(4, ratio / (1 << fine));
+  return finish(i, lerp(cover(i.uv, size, fine, span), cover(i.uv, size, fine + 1, span * .5), saturate(span * .5 - 1)));
 }
 
 // Reads one texel exactly. Every tile carries enough of its neighbours for the widest filter below.
 float4 texel(float2 p, float2 size) { return t.Load(int3(clamp(p, 0, size - 1), 0)); }
-float4 psNearest(P i) : SV_Target {
-  return finish(i, texel(floor(i.uv * i.e.xy), i.e.xy));
-}
 // Sharp filters overshoot at hard edges; colours have to stay valid, also relative to the transparency.
 float4 valid(float4 c) { c = saturate(c); c.rgb = min(c.rgb, c.a); return c; }
 
@@ -251,7 +262,8 @@ float4 psGrid(P i) : SV_Target {
 
         // Pixel entries in the order of Ps, then the shared vertex shader.
         static readonly string[] Entries = { "psImage", "psUi", "psSolid", "psGrid", "psCubic", "psLanczos",
-            "psNearest", "psMitchell", "psLanczosLimited", "psTrilinear", "psArea", "vsMain" };
+            "psMitchell", "psLanczosLimited", "psTrilinear", "psArea", "vsMain" };
+        const int Basic = 4; // the first ones are needed for the first picture, the others are optional filters
         static readonly IntPtr[] blobs = new IntPtr[Entries.Length];
 
         // Needs no device, so it runs on worker threads while the device is still being created. Safe to call twice.
@@ -259,7 +271,30 @@ float4 psGrid(P i) : SV_Target {
         {
             lock (blobs)
                 if (blobs[0] == IntPtr.Zero)
-                    System.Threading.Tasks.Parallel.For(0, Entries.Length, delegate(int i) { blobs[i] = (IntPtr)Compile(Entries[i], i == Entries.Length - 1 ? "vs_4_0" : "ps_4_0"); });
+                    System.Threading.Tasks.Parallel.For(0, Basic + 1, delegate(int i)
+                    {
+                        int at = i < Basic ? i : Entries.Length - 1;
+                        blobs[at] = (IntPtr)Compile(Entries[at], i < Basic ? "ps_4_0" : "vs_4_0");
+                    });
+        }
+
+        // The optional filters take longer to compile than everything else together. They are prepared after the
+        // first picture, one by one, so they do not delay the start on PCs with few processor cores.
+        public static void CompileFilters()
+        {
+            lock (Entries)
+                for (int i = Basic; i < Entries.Length - 1; i++)
+                    if (blobs[i] == IntPtr.Zero) System.Threading.Volatile.Write(ref blobs[i], (IntPtr)Compile(Entries[i], "ps_4_0"));
+        }
+
+        // Returns the wanted shader, or the basic one during the first moments when a filter is not compiled yet.
+        public Ps Available(Ps want)
+        {
+            int i = (int)want;
+            if (device == null || ps[i] != null) return want;
+            void* code = (void*)System.Threading.Volatile.Read(ref blobs[i]); void* o;
+            if (code == null || !Com.Ok(Com.Call(device, 15, (void*)Com.Call(code, 3), (void*)Com.Call(code, 4), null, &o))) return Ps.Image;
+            ps[i] = o; return want;
         }
 
         static void* Compile(string entry, string target)
@@ -284,7 +319,7 @@ float4 psGrid(P i) : SV_Target {
                 Element(el, pos, 0, 16, 0); Element(el + 32, tex, 0, 16, 8); Element(el + 64, col, 0, 2, 16); Element(el + 96, tex, 1, 2, 32);
                 Com.Check(Com.Call(device, 11, el, (void*)4, bytes, size, &o), "CreateInputLayout"); layout = o;
             }
-            for (int i = 0; i < ps.Length; i++)
+            for (int i = 0; i < Basic; i++)
             {
                 code = (void*)blobs[i];
                 Com.Check(Com.Call(device, 15, (void*)Com.Call(code, 3), (void*)Com.Call(code, 4), null, &o), "CreatePixelShader");
@@ -367,7 +402,6 @@ float4 psGrid(P i) : SV_Target {
             {
                 switch (Filter)
                 {
-                    case Upscale.Nearest: return Ps.Nearest;
                     case Upscale.Mitchell: return Ps.Mitchell;
                     case Upscale.Bicubic: return Ps.Cubic;
                     case Upscale.Lanczos: return Ps.Lanczos;

@@ -41,7 +41,7 @@ Choose enlargement and reduction independently. Both start on Automatic. You can
 | Filter | Result |
 |---|---|
 | Automatic | Smooth, turning into crisp pixels between 200% and 400% |
-| Nearest | Picks a single source pixel, even at fractional zoom. Useful for inspecting pixels and pixel art |
+| Nearest | Crisp pixel blocks at any zoom, with smoothed edges so that they stay even. For inspecting pixels and pixel art |
 | Bilinear | Soft edges |
 | Mitchell–Netravali | Balanced cubic filter with less ringing than Bicubic |
 | Bicubic | Sharp Catmull–Rom interpolation |
@@ -56,7 +56,7 @@ Choose enlargement and reduction independently. Both start on Automatic. You can
 | Trilinear | Fast, softer blend between prefiltered sizes |
 | Area averaging | Weights pixels by how much of each output pixel they cover |
 
-The filters operate on the texture currently available. Temporary enlarged previews use a simple filter until detail arrives. Area averaging uses prefiltered levels below 50% to keep the work per pixel bounded. At extreme reductions it caps the footprint at 64 texture pixels per axis.
+The filters operate on the texture currently available. Temporary enlarged previews use a simple filter until detail arrives. Area averaging is exact down to 50%. Below that it blends two prefiltered levels, which keeps the work per pixel bounded and the sharpness even while zooming. At extreme reductions it caps the footprint at 64 texture pixels per axis.
 
 ## Formats
 

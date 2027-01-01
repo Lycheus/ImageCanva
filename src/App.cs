@@ -131,6 +131,12 @@ namespace ImageCanvas
             TakeBatches();
             benchEpoch = Stats.Now();
             Frame();
+            Thread filters = new Thread(delegate()
+            {
+                try { Renderer.CompileFilters(); } catch (Exception) { } // the basic filters keep working
+                Win.PostMessageW(hwnd, Win.WM_APP_LOADED, IntPtr.Zero, IntPtr.Zero); // draw again with the chosen filter
+            });
+            filters.IsBackground = true; filters.Priority = ThreadPriority.BelowNormal; filters.Name = "Filters"; filters.Start();
 
             while (running)
             {
@@ -163,7 +169,7 @@ namespace ImageCanvas
             {
                 if (t == typeof(Bench) || t.IsInterface || t.ContainsGenericParameters) continue;
                 foreach (MethodInfo m in t.GetMethods(All))
-                    if (!m.IsAbstract && m.GetMethodBody() != null)
+                    if (!m.IsAbstract && !m.ContainsGenericParameters && m.GetMethodBody() != null)
                         try { System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(m.MethodHandle); } catch (Exception) { }
             }
         }
@@ -938,7 +944,7 @@ namespace ImageCanvas
         {
             bool turned = it.orient >= 5; double w = a.x1 - a.x0, h = a.y1 - a.y0;
             float texel = (float)(w / (turned ? t.h : t.w)); if (!native) texel = Math.Min(texel, 1.5f);
-            Ps shader = r.ImageShader(native, texel);
+            Ps shader = r.Available(r.ImageShader(native, texel));
             Color4 c = Color4.White(alpha); float chk = it.alpha ? 1 : 0;
             for (int i = 0; i < t.tiles.Length; i++)
             {
@@ -1055,7 +1061,7 @@ namespace ImageCanvas
             finally { Modal(false); Win.DestroyMenu(m); dirty = true; }
         }
         static readonly string[] FilterNames = { "Automatic", "Nearest", "Bilinear", "Mitchell–Netravali", "Bicubic", "Lanczos", "Lanczos Anti-Ringing" };
-        static readonly string[] FilterNotes = { "smooth to crisp pixels", "exact pixels", "soft", "balanced", "sharp Catmull–Rom", "fine detail", "fewer halos" };
+        static readonly string[] FilterNotes = { "smooth to crisp pixels", "crisp pixels", "soft", "balanced", "sharp Catmull–Rom", "fine detail", "fewer halos" };
         static readonly string[] ReductionNames = { "Automatic", "Trilinear", "Area averaging" };
         static readonly string[] ReductionNotes = { "crisp detail", "soft and fast", "weighted coverage" };
 

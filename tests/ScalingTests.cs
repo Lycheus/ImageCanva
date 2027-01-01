@@ -87,10 +87,76 @@ namespace ImageCanvas
                 for (int i = 0; i < gray.Length; i++)
                     gray[i] = 0xff000000u + 0x10101u * (uint)TestGray(i % it.srcW, i / it.srcW);
                 fixed (uint* p = gray) it.preview = Tiler.Build(a.r.device, (byte*)p, it.srcW, it.srcH, 1);
+                a.CheckLateFilters();
                 a.CheckEnlargement(it);
+                a.CheckPixelBlocks(it);
                 a.CheckReduction(it);
+                a.CheckEvenReduction();
             }
             finally { Free(it); a.r.CloseTestTarget(); Tiler.Trim(); }
+        }
+
+        // Filters are compiled after the first picture. Until then the basic shader has to step in.
+        void CheckLateFilters()
+        {
+            IntPtr[] blobs = (IntPtr[])typeof(Renderer).GetField("blobs", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic).GetValue(null);
+            IntPtr area = blobs[(int)Ps.Area];
+            try
+            {
+                blobs[(int)Ps.Area] = IntPtr.Zero;
+                Check(r.Available(Ps.Area) == Ps.Image && r.Available(Ps.Grid) == Ps.Grid, "A missing filter must fall back to the basic shader");
+            }
+            finally { blobs[(int)Ps.Area] = area; }
+            Check(r.Available(Ps.Area) == Ps.Area, "A filter that became ready is not used");
+        }
+
+        // Nearest draws even pixel blocks: each screen pixel shows the source pixels it covers, by their share. This also
+        // holds when screen pixels lie exactly between two source pixels, where picking just one tore the image apart
+        // along the diagonal between the two triangles of a quad.
+        void CheckPixelBlocks(Item it)
+        {
+            r.Filter = Upscale.Nearest; r.ReductionFilter = Downscale.Auto;
+            double[,] cases = { { 1.5, -.25 }, { 2, .5 }, { 2, 0 }, { 3, .5 }, { 4, 0 } };
+            for (int c = 0; c < cases.GetLength(0); c++)
+            {
+                double scale = cases[c, 0], shift = cases[c, 1];
+                byte[,] patch = RenderPatch(it, scale, 960, shift);
+                for (int y = 1; y < patch.GetLength(0); y++) for (int x = 1; x < patch.GetLength(1); x++)
+                {
+                    double sum = 0; const int Parts = 24;
+                    for (int v = 0; v < Parts; v++) for (int u = 0; u < Parts; u++)
+                        sum += TestGray(16 + (int)((x + (u + .5) / Parts - shift) / scale), (int)((y + (v + .5) / Parts - shift) / scale));
+                    Check(Math.Abs(patch[y, x] - sum / (Parts * Parts)) <= 2, "Uneven pixel blocks at " + scale + "x, offset " + shift + ", pixel " + x + ", " + y);
+                }
+            }
+        }
+
+        // Crossing 50 % and 25 % changes the mip levels in use. That must not be visible as a jump.
+        void CheckEvenReduction()
+        {
+            Item noise = new Item { srcW = 512, dispW = 512, srcH = 512, dispH = 512, orient = 1, previewIsFull = true, previewFade = 1 };
+            uint[] gray = new uint[512 * 512]; uint seed = 1;
+            for (int i = 0; i < gray.Length; i++) { seed = seed * 1664525 + 1013904223; gray[i] = 0xff000000u + 0x10101u * (seed >> 24); }
+            try
+            {
+                fixed (uint* p = gray) noise.preview = Tiler.Build(r.device, (byte*)p, 512, 512, 1);
+                r.ReductionFilter = Downscale.Area;
+                foreach (double limit in new double[] { .5, .25 })
+                {
+                    byte[,] above = RenderNoise(noise, limit * 1.0002), below = RenderNoise(noise, limit * .9998);
+                    double change = 0;
+                    for (int y = 0; y < 100; y++) for (int x = 0; x < 100; x++) change += Math.Abs(above[y, x] - below[y, x]) / 10000.0;
+                    Check(change < 2, "Area averaging jumps by " + change.ToString("F1") + " levels at " + limit);
+                }
+            }
+            finally { Free(noise); }
+        }
+        byte[,] RenderNoise(Item it, double scale)
+        {
+            r.Begin(); r.SetView(0, 0, 32, 0, 1);
+            double at = 50.3 - 256 * scale;
+            DrawItem(it, new Rc { x0 = at, y0 = at, x1 = at + 512 * scale, y1 = at + 512 * scale }, 1);
+            return r.ReadGray(100);
         }
 
         void CheckEnlargement(Item it)
@@ -115,12 +181,8 @@ namespace ImageCanvas
             }
             Check(64 > edgeMin[(int)Upscale.Mitchell] && edgeMin[(int)Upscale.Mitchell] > edgeMin[(int)Upscale.Bicubic]
                 && edgeMin[(int)Upscale.Bicubic] > edgeMin[(int)Upscale.Lanczos], "Unexpected order of edge overshoot");
-            // Offset by a quarter pixel so that no sample falls on a nearest-neighbour tie.
             r.Filter = Upscale.Nearest;
             byte[,] point = RenderPatch(it, 1.5, 960, -.25);
-            for (int y = 0; y < 48; y++) for (int x = 0; x < 48; x++)
-                Check(point[y, x] == TestGray(16 + (int)((x + .75) / 1.5), (int)((y + .75) / 1.5)),
-                    "Nearest changed a source pixel at fractional zoom");
             r.ReductionFilter = Downscale.Area;
             MatchPatch(point, RenderPatch(it, 1.5, 960, -.25), "Reduction setting affected enlargement");
         }
