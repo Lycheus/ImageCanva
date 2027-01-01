@@ -43,6 +43,12 @@ namespace ImageCanvas
             return args.Length != 0 && (args[0] == "--bench" || args[0] == "--bench-load");
         }
 
+        static bool ReadFilter<T>(string name, out T value) where T : struct
+        {
+            return Enum.TryParse(name, true, out value) && name.Equals(value.ToString(), StringComparison.OrdinalIgnoreCase)
+                && Enum.IsDefined(typeof(T), value);
+        }
+
         bool ConfigureBenchmark(ref string[] args)
         {
             if (!IsBenchmark(args)) return true;
@@ -57,6 +63,14 @@ namespace ImageCanvas
                 double ms;
                 valid = ReadNumber(args[start++].Substring(6), out ms);
                 hoverSeconds = ms / 1000;
+            }
+            while (valid && start < args.Length)
+            {
+                string arg = args[start];
+                if (arg.StartsWith("--up=", StringComparison.Ordinal)) valid = ReadFilter(arg.Substring(5), out r.Filter);
+                else if (arg.StartsWith("--down=", StringComparison.Ordinal)) valid = ReadFilter(arg.Substring(7), out r.ReductionFilter);
+                else break;
+                start++;
             }
             if (!valid || args.Length == start)
             {
@@ -207,6 +221,7 @@ namespace ImageCanvas
                 deviceTicks * 1000 / freq, shaderTicks * 1000 / freq, setupTicks * 1000 / freq);
             log.AppendFormat(Invariant, "gpu            {0}\r\nwindow         {1} x {2}\r\nimages         {3} ({4} previews, {5} detail textures)\r\n",
                 r.AdapterName, r.Width, r.Height, items.Count, coverage.previews, coverage.full);
+            log.AppendFormat(Invariant, "scaling        --up={0} --down={1}\r\n", r.Filter, r.ReductionFilter);
             log.AppendFormat(Invariant, "visible        {0}/{1} valid images ready, {2}/{1} native pixels, {3}/{1} fades complete\r\n",
                 coverage.ready, coverage.visible, coverage.native, coverage.faded);
             if (bench == null)
