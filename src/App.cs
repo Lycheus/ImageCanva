@@ -12,7 +12,7 @@ using ComTypes = System.Runtime.InteropServices.ComTypes;
 
 [assembly: AssemblyTitle("Image Canvas")]
 [assembly: AssemblyProduct("Image Canvas")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.7.2")]
 
 namespace ImageCanvas
@@ -910,6 +910,8 @@ namespace ImageCanvas
         {
             bool turned = it.orient >= 5; double w = a.x1 - a.x0, h = a.y1 - a.y0;
             float texel = (float)(w / (turned ? t.h : t.w)); if (!native) texel = Math.Min(texel, 1.5f);
+            // The wide filters only make a difference when enlarging. Previews that are still waiting for detail stay simple.
+            Ps shader = !native || texel <= 1 ? Ps.Image : r.Filter == Upscale.Bicubic ? Ps.Cubic : r.Filter == Upscale.Lanczos ? Ps.Lanczos : Ps.Image;
             Color4 c = Color4.White(alpha); float chk = it.alpha ? 1 : 0;
             for (int i = 0; i < t.tiles.Length; i++)
             {
@@ -924,7 +926,7 @@ namespace ImageCanvas
                 float ua, va, ub, vb, uc, vc, ud, vd;
                 Uv(it.orient, l, tp, t, ref q, out ua, out va); Uv(it.orient, rr, tp, t, ref q, out ub, out vb);
                 Uv(it.orient, l, bt, t, ref q, out uc, out vc); Uv(it.orient, rr, bt, t, ref q, out ud, out vd);
-                r.Quad(Ps.Image, q.srv, (float)sx0, (float)sy0, (float)sx1, (float)sy1, ua, va, ub, vb, uc, vc, ud, vd, c, q.tw, q.th, texel, chk);
+                r.Quad(shader, q.srv, (float)sx0, (float)sy0, (float)sx1, (float)sy1, ua, va, ub, vb, uc, vc, ud, vd, c, q.tw, q.th, texel, chk);
             }
         }
 
@@ -964,6 +966,7 @@ namespace ImageCanvas
                 case Cmd.Sort: SortMenu(); break;
                 case Cmd.FitAll: FitAll(); break;
                 case Cmd.Actual: ActualSize(); break;
+                case Cmd.Filter: FilterMenu(); break;
             }
             dirty = true;
         }
@@ -1016,12 +1019,32 @@ namespace ImageCanvas
             {
                 string s = (string)entries[i];
                 if (s == "-") Win.AppendMenuW(m, 0x800, IntPtr.Zero, null);
-                else Win.AppendMenuW(m, (int)entries[i + 1] < 0 ? 1u : 0u, (IntPtr)Math.Abs((int)entries[i + 1]), s);
+                else // a negative number means disabled, a leading * means ticked
+                    Win.AppendMenuW(m, (int)entries[i + 1] < 0 ? 1u : s[0] == '*' ? 8u : 0u, (IntPtr)Math.Abs((int)entries[i + 1]), s.TrimStart('*'));
             }
             POINT p; p.x = x; p.y = y; Win.ClientToScreen(hwnd, ref p);
             Modal(true);
             try { return Win.TrackPopupMenuEx(m, 0x100 | 0x2, p.x, p.y, hwnd, IntPtr.Zero); }
             finally { Modal(false); Win.DestroyMenu(m); dirty = true; }
+        }
+        static readonly string[] FilterNames = { "Automatic", "Nearest", "Bilinear", "Trilinear", "Bicubic", "Lanczos" };
+        static readonly string[] FilterNotes = { "smooth, crisp pixels from 400%", "crisp pixels", "soft", "like bilinear, softer when zoomed out", "sharper", "sharpest" };
+        void FilterMenu()
+        {
+            object[] entries = new object[FilterNames.Length * 2];
+            for (int i = 0; i < FilterNames.Length; i++)
+            {
+                entries[i * 2] = ((int)r.Filter == i ? "*" : "") + FilterNames[i] + "\t" + FilterNotes[i]; entries[i * 2 + 1] = i + 1;
+            }
+            int c = Menu(mx, my, entries);
+            if (c > 0) r.Filter = (Upscale)(c - 1);
+        }
+        // Steps through the filters without moving the view, which makes them easy to compare.
+        void NextFilter(int step)
+        {
+            int n = FilterNames.Length; r.Filter = (Upscale)(((int)r.Filter + step + n) % n);
+            Item f = Focus(); bool enlarged = f != null && f.w / f.dispW * cur.s > 1 + 1e-6;
+            Toast("Upscaling: " + FilterNames[(int)r.Filter] + (enlarged ? "" : " (visible above 100%)"));
         }
         void SortMenu()
         {
@@ -1109,6 +1132,7 @@ namespace ImageCanvas
             else if (k == 'G') Run(Cmd.Gap);
             else if (k == 'F' || k == '0' || k == 0x24) FitAll();
             else if (k == '1') ActualSize();
+            else if (k == 'U') NextFilter(Win.Key(0x10) ? -1 : 1);
             else if (k == 0xBB || k == 0x6B) ZoomAt(r.Width / 2.0, r.Height / 2.0, tgt.s * 1.3, ZoomTau);
             else if (k == 0xBD || k == 0x6D) ZoomAt(r.Width / 2.0, r.Height / 2.0, tgt.s / 1.3, ZoomTau);
             else if (k == 0x25 || k == 0x26) Step(-1);

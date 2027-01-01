@@ -5,7 +5,10 @@ using System.Text;
 
 namespace ImageCanvas
 {
-    enum Ps { Image = 0, Ui = 1, Solid = 2, Grid = 3 }
+    enum Ps { Image = 0, Ui = 1, Solid = 2, Grid = 3, Cubic = 4, Lanczos = 5 }
+
+    // How images are enlarged beyond 100 %. The first four share one shader and are told apart there by their number.
+    enum Upscale { Auto = 0, Nearest = 1, Bilinear = 2, Trilinear = 3, Bicubic = 4, Lanczos = 5 }
 
     [StructLayout(LayoutKind.Sequential)]
     struct Vtx { public float x, y, u, v, r, g, b, a, e0, e1, e2, e3; }
@@ -37,7 +40,7 @@ namespace ImageCanvas
 
         public void* device;
         void* ctx, swap, rtv, vs, layout, vb, cb, sampler, blend, raster;
-        void*[] ps = new void*[4];
+        void*[] ps = new void*[Entries.Length - 1];
         IntPtr waitable;
         bool frameReady;
         int vbCap;
@@ -51,32 +54,81 @@ namespace ImageCanvas
         public string AdapterName = "";
 
         const string Hlsl = @"
-cbuffer C : register(b0) { float4 vp; float4 grid; };
+cbuffer C : register(b0) { float4 vp; float4 grid; }; // vp.w = the Upscale setting
 struct V { float2 p : POSITION; float2 uv : TEXCOORD0; float4 c : COLOR0; float4 e : TEXCOORD1; };
 struct P { float4 p : SV_POSITION; float2 uv : TEXCOORD0; float4 c : COLOR0; nointerpolation float4 e : TEXCOORD1; };
 Texture2D t : register(t0); SamplerState s : register(s0);
 P vsMain(V i) { P o; o.p = float4(i.p.x * vp.x - 1, 1 - i.p.y * vp.y, 0, 1); o.uv = i.uv; o.c = i.c; o.e = i.e; return o; }
 
+// Puts transparent images on a checkerboard and applies the fade.
+float4 finish(P i, float4 c) {
+  if (i.e.w > 0) {
+    float2 q = floor((i.p.xy - grid.xy) / (8 * vp.z));
+    c += (1 - c.a) * float4((frac((q.x + q.y) * .5) < .25 ? .32 : .40).xxx, 1);
+  }
+  return c * i.c.a;
+}
+
 // e.xy = texture size, e.z = screen pixels per texel, e.w = 1 when the image has transparency
 float4 psImage(P i) : SV_Target {
   float k = i.e.z; float4 c;
-  if (k < 1) {
+  if (k < 1 && vp.w == 3) {
+    c = t.SampleLevel(s, i.uv, -log2(k)); // plain trilinear: a blend of the two nearest mip levels
+  } else if (k < 1) {
     // Four taps spread over the pixel, one mip sharper than usual: crisp and shimmer-free when zoomed out.
     float w = saturate((1 - k) * 2), lod = max(0, -log2(k) - 1);
     float2 dx = ddx(i.uv) * w, dy = ddy(i.uv) * w;
     c = 0.25 * (t.SampleLevel(s, i.uv + dx * .125 + dy * .375, lod) + t.SampleLevel(s, i.uv - dx * .125 - dy * .375, lod)
               + t.SampleLevel(s, i.uv + dx * .375 - dy * .125, lod) + t.SampleLevel(s, i.uv - dx * .375 + dy * .125, lod));
   } else {
-    // Bilinear up to about 200%, turning into clean, anti-aliased pixel blocks by 400%.
-    float sharp = lerp(1, k, smoothstep(2, 4, k));
+    // sharp = 1 is bilinear, sharp = k gives clean, anti-aliased pixel blocks.
+    // Automatic is bilinear up to about 200% and turns into pixel blocks by 400%.
+    float sharp = vp.w == 0 ? lerp(1, k, smoothstep(2, 4, k)) : vp.w == 1 ? k : 1;
     float2 f = i.uv * i.e.xy - .5, b = floor(f);
     c = t.SampleLevel(s, (b + saturate((f - b - .5) * sharp + .5) + .5) / i.e.xy, 0);
   }
-  if (i.e.w > 0) {
-    float2 q = floor((i.p.xy - grid.xy) / (8 * vp.z));
-    c += (1 - c.a) * float4((frac((q.x + q.y) * .5) < .25 ? .32 : .40).xxx, 1);
+  return finish(i, c);
+}
+
+// Reads one texel exactly. Every tile carries enough of its neighbours for the widest filter below.
+float4 texel(float2 p, float2 size) { return t.Load(int3(clamp(p, 0, size - 1), 0)); }
+// Sharp filters overshoot at hard edges; colours have to stay valid, also relative to the transparency.
+float4 valid(float4 c) { c = saturate(c); c.rgb = min(c.rgb, c.a); return c; }
+
+// Bicubic (Catmull-Rom), 4 x 4 texels
+float4 cubicWeights(float x) {
+  float x2 = x * x, x3 = x2 * x;
+  return float4(-x3 + 2 * x2 - x, 3 * x3 - 5 * x2 + 2, -3 * x3 + 4 * x2 + x, x3 - x2) * .5;
+}
+float4 psCubic(P i) : SV_Target {
+  float2 f = i.uv * i.e.xy - .5, b = floor(f);
+  float4 x = cubicWeights(f.x - b.x), y = cubicWeights(f.y - b.y), c = 0;
+  [unroll] for (int v = 0; v < 4; v++) {
+    float4 row = 0;
+    [unroll] for (int h = 0; h < 4; h++) row += x[h] * texel(b + float2(h - 1, v - 1), i.e.xy);
+    c += y[v] * row;
   }
-  return c * i.c.a;
+  return finish(i, valid(c));
+}
+
+// Lanczos with three lobes, 6 x 6 texels
+float3 lanczos(float3 x) {
+  x = max(abs(x), 1e-4) * 3.14159265;
+  return 3 * sin(x) * sin(x / 3) / (x * x);
+}
+float4 psLanczos(P i) : SV_Target {
+  float2 f = i.uv * i.e.xy - .5, b = floor(f), d = f - b;
+  float x[6], y[6]; float2 sum = 0; float4 c = 0;
+  float3 xl = lanczos(d.x + float3(2, 1, 0)), xr = lanczos(d.x - float3(1, 2, 3));
+  float3 yl = lanczos(d.y + float3(2, 1, 0)), yr = lanczos(d.y - float3(1, 2, 3));
+  [unroll] for (int n = 0; n < 3; n++) { x[n] = xl[n]; x[n + 3] = xr[n]; y[n] = yl[n]; y[n + 3] = yr[n]; }
+  sum = float2(dot(xl + xr, 1), dot(yl + yr, 1));
+  [unroll] for (int v = 0; v < 6; v++) {
+    float4 row = 0;
+    [unroll] for (int h = 0; h < 6; h++) row += x[h] * texel(b + float2(h - 2, v - 2), i.e.xy);
+    c += y[v] * row;
+  }
+  return finish(i, valid(c / (sum.x * sum.y)));
 }
 float4 psUi(P i) : SV_Target { return t.SampleLevel(s, i.uv, 0) * i.c; }
 float4 psSolid(P i) : SV_Target { return i.c; }
@@ -142,15 +194,15 @@ float4 psGrid(P i) : SV_Target {
             return hr;
         }
 
-        static readonly string[] Entries = { "psImage", "psUi", "psSolid", "psGrid", "vsMain" };
-        static readonly IntPtr[] blobs = new IntPtr[5];
+        static readonly string[] Entries = { "psImage", "psUi", "psSolid", "psGrid", "psCubic", "psLanczos", "vsMain" }; // in the order of Ps
+        static readonly IntPtr[] blobs = new IntPtr[Entries.Length];
 
         // Needs no device, so it runs on worker threads while the device is still being created. Safe to call twice.
         public static void CompileShaders()
         {
             lock (blobs)
                 if (blobs[0] == IntPtr.Zero)
-                    System.Threading.Tasks.Parallel.For(0, 5, delegate(int i) { blobs[i] = (IntPtr)Compile(Entries[i], i == 4 ? "vs_4_0" : "ps_4_0"); });
+                    System.Threading.Tasks.Parallel.For(0, Entries.Length, delegate(int i) { blobs[i] = (IntPtr)Compile(Entries[i], i == Entries.Length - 1 ? "vs_4_0" : "ps_4_0"); });
         }
 
         static void* Compile(string entry, string target)
@@ -166,7 +218,7 @@ float4 psGrid(P i) : SV_Target {
         {
             void* o;
             CompileShaders();
-            void* code = (void*)blobs[4];
+            void* code = (void*)blobs[Entries.Length - 1];
             void* bytes = (void*)Com.Call(code, 3); void* size = (void*)Com.Call(code, 4);
             Com.Check(Com.Call(device, 12, bytes, size, null, &o), "CreateVertexShader"); vs = o;
             fixed (byte* pos = Encoding.ASCII.GetBytes("POSITION\0"), tex = Encoding.ASCII.GetBytes("TEXCOORD\0"), col = Encoding.ASCII.GetBytes("COLOR\0"))
@@ -175,7 +227,7 @@ float4 psGrid(P i) : SV_Target {
                 Element(el, pos, 0, 16, 0); Element(el + 32, tex, 0, 16, 8); Element(el + 64, col, 0, 2, 16); Element(el + 96, tex, 1, 2, 32);
                 Com.Check(Com.Call(device, 11, el, (void*)4, bytes, size, &o), "CreateInputLayout"); layout = o;
             }
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < ps.Length; i++)
             {
                 code = (void*)blobs[i];
                 Com.Check(Com.Call(device, 15, (void*)Com.Call(code, 3), (void*)Com.Call(code, 4), null, &o), "CreatePixelShader");
@@ -242,9 +294,11 @@ float4 psGrid(P i) : SV_Target {
 
         public void Begin() { nv = 0; nc = 0; }
 
+        public Upscale Filter;
+
         public void SetView(float originX, float originY, float step, float fade, float ui)
         {
-            consts[0] = 2f / Width; consts[1] = 2f / Height; consts[2] = ui; consts[3] = 0;
+            consts[0] = 2f / Width; consts[1] = 2f / Height; consts[2] = ui; consts[3] = (float)Filter;
             consts[4] = originX; consts[5] = originY; consts[6] = step; consts[7] = fade;
         }
 
@@ -336,7 +390,7 @@ float4 psGrid(P i) : SV_Target {
         public void Dispose()
         {
             if (ctx != null) Com.Call(ctx, 110 /* ClearState */);
-            for (int i = 0; i < 4; i++) { void* p = ps[i]; Com.Release(p); ps[i] = null; }
+            for (int i = 0; i < ps.Length; i++) { void* p = ps[i]; Com.Release(p); ps[i] = null; }
             Com.Release(ref vb); Com.Release(ref cb); Com.Release(ref sampler); Com.Release(ref blend); Com.Release(ref raster);
             Com.Release(ref layout); Com.Release(ref vs); Com.Release(ref rtv);
             if (waitable != IntPtr.Zero) { Win.CloseHandle(waitable); waitable = IntPtr.Zero; }

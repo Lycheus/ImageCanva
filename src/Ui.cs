@@ -105,7 +105,7 @@ namespace ImageCanvas
             r.Sprite(srv, (float)Math.Round(x), (float)Math.Round(y), w, h, 0, 0, 1, 1, Color4.White(alpha));
         }
     }
-    enum Cmd { None, Open, Horizontal, Vertical, Match, Gap, Sort, FitAll, Actual, ChipClose, ChipGrip }
+    enum Cmd { None, Open, Horizontal, Vertical, Match, Gap, Sort, FitAll, Actual, Filter, ChipClose, ChipGrip }
 
     sealed class Ui
     {
@@ -145,7 +145,7 @@ namespace ImageCanvas
             Add(Cmd.Open, "Open", "+", false);
             Add(Cmd.Horizontal, "Horizontal", "h", true); Add(Cmd.Vertical, "Vertical", "v", false);
             Add(Cmd.Match, "Match size", null, true); Add(Cmd.Gap, "Gap", null, false); Add(Cmd.Sort, "Sort", null, false);
-            Add(Cmd.FitAll, "Fit", null, true); Add(Cmd.Actual, "1:1", null, false);
+            Add(Cmd.FitAll, "Fit", null, true); Add(Cmd.Actual, "1:1", null, false); Add(Cmd.Filter, "Upscale", null, false);
             float x = 6 * s;
             foreach (Btn b in btns)
             {

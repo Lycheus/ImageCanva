@@ -23,11 +23,25 @@ Run `build.cmd`. It uses the C# compiler that is part of Windows, so no tools ar
 | Gap between images | Toolbar, or `G` |
 | Reorder | Drag an image's name label, or `Ctrl`+drag the image |
 | Fit all / fit one / 100% | `F` / double-click / `1` |
+| Upscaling filter | Toolbar "Upscale", or `U` / `Shift`+`U` to step through them |
 | Previous / next image | Arrow keys |
 | Remove an image | `Del`, or the × on its label |
 | Hide the toolbar / full screen | `Tab` / `F11` |
 
 Right-click for sorting, moving and removing.
+
+## Upscaling
+
+The filter is used wherever an image is shown larger than its real size: when zooming in beyond 100%, and for small images enlarged by "Match size". It is applied by the graphics card while drawing, so files are never changed.
+
+| Filter | Result |
+|---|---|
+| Automatic | Smooth, turning into crisp pixels between 200% and 400% |
+| Nearest | Crisp pixel blocks at any zoom, for pixel art and inspecting pixels |
+| Bilinear | Soft |
+| Trilinear | The same as bilinear when enlarging, because there is no smaller mip level to blend in; softer than the other filters when zoomed out |
+| Bicubic | Catmull-Rom, sharper than bilinear |
+| Lanczos | Three lobes, the sharpest; can show slight halos along hard edges |
 
 ## Formats
 

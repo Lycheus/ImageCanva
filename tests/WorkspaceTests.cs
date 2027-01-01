@@ -86,6 +86,7 @@ namespace ImageCanvas
             CheckNeighbours();
             CheckGrowingCanvas();
             CheckLargePhoto();
+            CheckFilters();
             CheckBenchmarks();
         }
 
@@ -248,6 +249,34 @@ namespace ImageCanvas
                     while (a.loader.Pick(out job)) full |= job.full;
                     Check(full, "An image of " + side + " x " + side + " could never be decoded");
                 }
+        }
+
+        // Which shader draws the image, for every filter and on both sides of 100 %.
+        static void CheckFilters()
+        {
+            Renderer.CompileShaders();
+            foreach (Upscale filter in Enum.GetValues(typeof(Upscale)))
+            {
+                Ps wide = filter == Upscale.Bicubic ? Ps.Cubic : filter == Upscale.Lanczos ? Ps.Lanczos : Ps.Image;
+                Check(ImageShader(filter, 3, true) == wide, filter + " is not used when enlarging");
+                Check(ImageShader(filter, .5, true) == Ps.Image, filter + " must not touch images shown smaller than 100 %");
+                Check(ImageShader(filter, 3, false) == Ps.Image, "A preview waiting for detail needs no wide filter");
+            }
+            App a = Canvas(Square(500)); a.hwnd = IntPtr.Zero;
+            for (int i = 0; i < FilterNames.Length; i++) a.NextFilter(1);
+            Check(a.r.Filter == Upscale.Auto, "Stepping through all filters must return to the first");
+            a.NextFilter(-1); Check(a.r.Filter == Upscale.Lanczos && a.toast.Contains("Lanczos"), "Stepping backwards");
+            Check(FilterNames.Length == Enum.GetValues(typeof(Upscale)).Length && FilterNotes.Length == FilterNames.Length, "A filter has no name");
+        }
+        static Ps ImageShader(Upscale filter, double zoom, bool native)
+        {
+            Item it = Square(500); it.preview = Texture(native ? 500 : 250); it.previewIsFull = native; it.previewFade = 1;
+            App a = Canvas(it); a.r.Filter = filter;
+            a.cur.s = a.tgt.s = zoom; a.cur.x = a.tgt.x = a.cur.y = a.tgt.y = 700; a.viewMoving = false;
+            a.Draw(1.0 / 60);
+            const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            object second = ((Array)typeof(Renderer).GetField("cmds", Hidden).GetValue(a.r)).GetValue(1); // the first one is the background
+            return (Ps)second.GetType().GetField("ps", Hidden).GetValue(second);
         }
 
         static void CheckBenchmarks()
